@@ -701,7 +701,7 @@ if(DYNLEX_WEB)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         LINK_DEPENDS "${DYNLEX_LIBRARY_SOURCES}"
     )
-    target_compile_definitions(dynlex_web PRIVATE DYNLEX_WEB=1 DYNLEX_VERSION="${PROJECT_VERSION}")
+    target_compile_definitions(dynlex_web PRIVATE DYNLEX_WEB=1)
     target_compile_options(dynlex_web PRIVATE "-fexceptions")
     target_link_libraries(dynlex_web PRIVATE nlohmann_json::nlohmann_json spirv-cross-core lldWasm)
     dynlex_link_llvm(dynlex_web ${DYNLEX_LLVM_COMMON_COMPONENTS} SPIRV)
