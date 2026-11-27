@@ -2,15 +2,7 @@
 # Specify minimum CMake version and project name
 #
 cmake_minimum_required (VERSION 3.21)
-set(DYNLEX_VERSION_FILE "${CMAKE_SOURCE_DIR}/metadata/VERSION")
-if(NOT EXISTS "${DYNLEX_VERSION_FILE}")
-    message(FATAL_ERROR "Missing VERSION file at ${DYNLEX_VERSION_FILE}")
-endif()
-file(READ "${DYNLEX_VERSION_FILE}" DYNLEX_VERSION_RAW)
-string(STRIP "${DYNLEX_VERSION_RAW}" DYNLEX_VERSION)
-if(NOT DYNLEX_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
-    message(FATAL_ERROR "Invalid version in VERSION file: '${DYNLEX_VERSION}'")
-endif()
+include(cmake/ProjectVersion.cmake)
 project (dynlex VERSION ${DYNLEX_VERSION})
 
 include(GNUInstallDirs)
@@ -190,6 +182,12 @@ endif()
 find_package(LLD REQUIRED CONFIG
     PATHS "${DYNLEX_LLVM_INSTALL_DIR}/lib/cmake/lld" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 include_directories(SYSTEM ${LLD_INCLUDE_DIRS})
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${DYNLEX_LLVM_METADATA_FILE}"
+    "${DYNLEX_LLVM_TOOLCHAIN_MARKER}"
+    "${DYNLEX_LLVM_VCS_HEADER}"
+    "${DYNLEX_LLD_TOOLCHAIN_MARKER}"
+)
 
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
 separate_arguments(DYNLEX_LLVM_COMPILE_OPTIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
@@ -199,7 +197,6 @@ separate_arguments(DYNLEX_LLVM_COMPILE_OPTIONS NATIVE_COMMAND "${LLVM_DEFINITION
 #
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set (CMAKE_VERBOSE_MAKEFILE 0) # 1 should be used for debugging
-set (CMAKE_SUPPRESS_REGENERATION TRUE) # Suppresses ZERO_CHECK
 set(CMAKE_CXX_STANDARD 23)
 option(DYNLEX_WEB "Build browser compiler target (Emscripten)" OFF)
 
