@@ -59,29 +59,7 @@ class:
         set handle to the handle of @intrinsic("lifecycle value")
         if handle != (0 as a pointer to a byte):
             @intrinsic("call", "dynlex_runtime", "dynlex_filesystem_staging_retain", nothing, handle)
-        set owner to the owner of the path of @intrinsic("lifecycle value")
-        if owner != (0 as a pointer to an integer):
-            set references to @intrinsic("dereference", owner)
-            store references + 1 at owner
-        set owner to the owner of the error message of @intrinsic("lifecycle value")
-        if owner != (0 as a pointer to an integer):
-            set references to @intrinsic("dereference", owner)
-            store references + 1 at owner
     release:
-        set owner to the owner of the error message of @intrinsic("lifecycle value")
-        if owner != (0 as a pointer to an integer):
-            set references to @intrinsic("dereference", owner)
-            if references = 1:
-                deallocate owner
-            else:
-                store references - 1 at owner
-        set owner to the owner of the path of @intrinsic("lifecycle value")
-        if owner != (0 as a pointer to an integer):
-            set references to @intrinsic("dereference", owner)
-            if references = 1:
-                deallocate owner
-            else:
-                store references - 1 at owner
         set handle to the handle of @intrinsic("lifecycle value")
         if handle != (0 as a pointer to a byte):
             @intrinsic("call", "dynlex_runtime", "dynlex_filesystem_staging_release", nothing, handle)

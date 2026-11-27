@@ -70,8 +70,8 @@ bool applyManagedLifecycle(ParseContext &context, const DataType &type, llvm::Va
 	);
 	ClassDefinition &definition = *type.classDefinition;
 	Section *customSection = retain ? definition.retainSection : definition.releaseSection;
-	if (customSection)
-		return invokeCustomLifecycle(context, type, value, customSection);
+	if (!retain && customSection && !invokeCustomLifecycle(context, type, value, customSection))
+		return false;
 	const auto &fields = definition.instantiations[type.classInstIndex].fieldTypes;
 	auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);
 	if (retain) {
@@ -95,6 +95,8 @@ bool applyManagedLifecycle(ParseContext &context, const DataType &type, llvm::Va
 				return false;
 		}
 	}
+	if (retain && customSection)
+		return invokeCustomLifecycle(context, type, value, customSection);
 	return true;
 }
 

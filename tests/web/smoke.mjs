@@ -821,6 +821,21 @@ if (targetLayoutOutput !== "4\n4\n12\n12\n20\n4\n16\n42\n2\n") {
   throw new Error(`Unexpected wasm target layout output: ${JSON.stringify(targetLayoutOutput)}`);
 }
 
+for (const fixture of ["managed_custom_fields", "managed_custom_zero_fields"]) {
+  const directory = new URL(`../required/${fixture}/`, import.meta.url);
+  const source = await readFile(new URL("main.dl", directory), "utf8");
+  const expected = await readFile(new URL("expected.txt", directory), "utf8");
+  assert.equal(await compileAndRun(source), expected, fixture);
+}
+
+for (const fixture of ["dereference_requires_pointer", "dereference_overload_body"]) {
+  const source = await readFile(new URL(`../required/${fixture}/main.dl`, import.meta.url), "utf8");
+  moduleInstance.ccall("dynlex_web_set_main_source", null, ["string"], [source]);
+  assert.notEqual(moduleInstance.ccall("dynlex_web_compile_and_emit_wasm", "number", [], []), 0, fixture);
+  const diagnostics = JSON.parse(moduleInstance.ccall("dynlex_web_get_diagnostics_json", "string", [], []));
+  assert.ok(diagnostics.diagnostics.some(item => item.message.includes("dereference requires a pointer argument")), fixture);
+}
+
 moduleInstance.ccall("dynlex_web_init", null, [], []);
 nextLspRequestId = 1;
 const shaderInitializeResult = requestLsp("initialize", {

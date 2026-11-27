@@ -94,8 +94,13 @@ void ExpressionInferenceSupport::inferAddressOfIntrinsic() {
 
 void ExpressionInferenceSupport::inferDereferenceIntrinsic() {
 	DataType ptrType = ensureExpressionType(expr->arguments[1], context, flexBindingFrameStack);
-	if (ptrType.isDeduced() && ptrType.isPointer())
-		expr->type = ptrType.dereferenced();
+	if (!ptrType.isDeduced())
+		return;
+	if (!ptrType.isPointer()) {
+		setConfiguredTypeFailure(expr->range, "dereference requires pointer");
+		return;
+	}
+	expr->type = ptrType.dereferenced();
 }
 
 void ExpressionInferenceSupport::inferCastIntrinsic() {

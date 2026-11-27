@@ -1,0 +1,23 @@
+integer means: @intrinsic("type", "int", 32)
+
+class:
+    patterns:
+        child
+    members:
+        number as integer
+    retain:
+        @intrinsic("discard", @intrinsic("call", "libc", "puts", integer, "retain child"))
+    release:
+        @intrinsic("discard", @intrinsic("call", "libc", "puts", integer, "release child"))
+
+class:
+    patterns:
+        parent
+    members:
+        member as child
+    retain:
+        @intrinsic("discard", @intrinsic("call", "libc", "puts", integer, "retain parent"))
+    release:
+        @intrinsic("discard", @intrinsic("call", "libc", "puts", integer, "release parent"))
+
+@intrinsic("store", held, @intrinsic("construct", parent, @intrinsic("construct", child, 17)))

@@ -885,6 +885,10 @@ and editor traces expose the actual count as `unique_grouping_trials_skipped`.
 
 Unary arithmetic intrinsics require numeric scalar or vector values. Classes, pointers, arrays, matrices, booleans, and type values are rejected during inference, before code generation. Floating-point vector negation uses the element type to select floating-point instructions.
 
+Dereference requires a pointer operand. A deduced non-pointer operand produces a
+configured type diagnostic during inference, including inside selected overload
+bodies, rather than leaving an untyped expression for code generation.
+
 ## Operand Reordering
 
 Binary infix patterns may declare `associativity: left` or `associativity: right`.
@@ -1124,6 +1128,12 @@ Returned owning values transfer their retained reference across that cleanup.
 Raw pointers are non-owning, regardless of their pointee type or pointer depth. Managed-lifecycle classification checks
 the pointer representation before inspecting array elements or class fields. Owning array values retain elements in forward
 order and release them in reverse order; pointer copies, arguments, returns, and fields do not retain or release their pointees.
+
+Custom class lifecycle sections supplement the lifecycle of owning fields.
+Retain visits fields before the class's custom retain section. Release runs the
+class's custom release section before releasing fields in reverse order.
+Runtime lifecycle discovery includes those fields even when the parent has
+custom sections, including zero-initialized owning fields.
 
 Lifecycle inference follows runtime expressions from main, exposed functions and their selected callees. Type-only
 operands do not make their class lifecycle bodies reachable. Runtime owning values, nested owning fields and explicit

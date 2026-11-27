@@ -1,0 +1,8 @@
+integer means: @intrinsic("type", "int")
+function choose left with right:
+    execute:
+        @intrinsic("return", @intrinsic("add", left, right))
+flex function choose {integer:left} with right:
+    replacement:
+        @intrinsic("dereference", right)
+@intrinsic("discard", choose 20 with 22)
