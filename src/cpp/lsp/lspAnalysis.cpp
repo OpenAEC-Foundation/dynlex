@@ -1,8 +1,8 @@
 #include "lspAnalysis.h"
-#include "pathUtils.h"
 #include "patternDefinition.h"
 #include "section.h"
 #include "sourceFile.h"
+#include "sourceIdentity.h"
 #include <algorithm>
 #include <stdexcept>
 #include <string_view>
@@ -67,18 +67,19 @@ void eraseImportTrackingForMain(ImportGraph &graph, const std::string &mainUri) 
 }
 
 void addImportTrackingForMain(ImportGraph &graph, const std::string &mainUri, const ParseContext &context) {
+	const std::string mainKey = canonicalSourceKey(mainUri);
 	for (const auto &[path, sourceFile] : context.importedFiles) {
 		(void)path;
 		if (!sourceFile)
 			continue;
-		const std::string importedUri = pathutil::toAbsoluteUri(sourceFile->uri);
-		if (importedUri != mainUri)
-			graph[importedUri].insert(mainUri);
+		if (sourceFile->canonicalPath != mainKey)
+			graph[sourceFile->canonicalPath].insert(mainUri);
 	}
 }
 
 std::vector<ParseContext *>
 findContextsForUri(const std::string &uri, const ParseContextMap &contexts, const ImportGraph &graph) {
+	const std::string sourceKey = canonicalSourceKey(uri);
 	struct Candidate {
 		ParseContext *context{};
 		std::string mainUri;
@@ -103,10 +104,9 @@ findContextsForUri(const std::string &uri, const ParseContextMap &contexts, cons
 			}
 
 			const bool hasDefinitionInUri = std::any_of(
-				section->patternDefinitions.begin(), section->patternDefinitions.end(),
-				[&](PatternDefinition *def) {
+				section->patternDefinitions.begin(), section->patternDefinitions.end(), [&](PatternDefinition *def) {
 				return def && def->range.line && def->range.line->sourceFile &&
-					   pathutil::toAbsoluteUri(def->range.line->sourceFile->uri) == uri;
+					   def->range.line->sourceFile->canonicalPath == sourceKey;
 			}
 			);
 			if (!hasDefinitionInUri)
@@ -133,7 +133,7 @@ findContextsForUri(const std::string &uri, const ParseContextMap &contexts, cons
 	};
 
 	addMainContexts(uri, false);
-	auto importIt = graph.find(uri);
+	auto importIt = graph.find(sourceKey);
 	if (importIt != graph.end()) {
 		for (const std::string &mainUri : importIt->second)
 			addMainContexts(mainUri, true);

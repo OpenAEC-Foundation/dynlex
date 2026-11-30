@@ -18,6 +18,7 @@
 #include "semanticTokenDebug.h"
 #include "sourceExpressionFacts.h"
 #include "sourceFile.h"
+#include "sourceIdentity.h"
 #include "sourceStringLiterals.h"
 #include "variable.h"
 #include <algorithm>
@@ -110,7 +111,8 @@ void DynLexServer::onDidOpen(const DidOpenTextDocumentParams &params) {
 	}
 
 	// Refresh consumers against the newly available editor snapshot.
-	if (observedBy.contains(uri) && !observedBy.at(uri).empty()) {
+	const std::string sourceKey = canonicalSourceKey(uri);
+	if (observedBy.contains(sourceKey) && !observedBy.at(sourceKey).empty()) {
 		recompileDependents(uri);
 		requestSemanticTokensRefresh();
 		return;
@@ -440,7 +442,7 @@ void DynLexServer::recompileMainDocument(const std::string &uri) {
 }
 
 void DynLexServer::recompileDependents(const std::string &uri) {
-	auto it = observedBy.find(uri);
+	auto it = observedBy.find(canonicalSourceKey(uri));
 	if (it == observedBy.end())
 		return;
 
@@ -675,11 +677,11 @@ static Section *findOwningVariableSection(Section *fromSection, VariableReferenc
 }
 
 static Section *findOwningVariableSectionAtSource(
-	ParseContext &context, const std::string &uri, int line, int character, VariableReference *targetDefinition,
+	ParseContext &context, const std::string &sourceKey, int line, int character, VariableReference *targetDefinition,
 	const std::string &name
 ) {
 	for (CodeLine *codeLine : context.codeLines) {
-		if (!codeLine || !codeLine->containsSourceLocation(uri, line, character))
+		if (!codeLine || !codeLine->containsCanonicalSourceLocation(sourceKey, line, character))
 			continue;
 		Section *owner = findOwningVariableSection(codeLine->section, targetDefinition, name);
 		if (owner)
@@ -691,8 +693,8 @@ static Section *findOwningVariableSectionAtSource(
 static bool sameSourceLocation(const SourceLocation &a, const SourceLocation &b) {
 	if (!a.sourceFile || !b.sourceFile)
 		return false;
-	return pathutil::toAbsoluteUri(a.sourceFile->uri) == pathutil::toAbsoluteUri(b.sourceFile->uri) &&
-		   a.sourceFileLineIndex == b.sourceFileLineIndex && a.column == b.column;
+	return a.sourceFile->canonicalPath == b.sourceFile->canonicalPath && a.sourceFileLineIndex == b.sourceFileLineIndex &&
+		   a.column == b.column;
 }
 
 static bool sameVariableDefinitionSource(VariableReference *a, VariableReference *b) {
@@ -733,8 +735,7 @@ findInstantiatedOwnerSectionForDefinition(ParseContext &context, VariableReferen
 				SourceLocation patternStart = patternDef->range.sourceStart();
 				if (!patternStart.sourceFile || !definitionStart.sourceFile)
 					continue;
-				if (pathutil::toAbsoluteUri(patternStart.sourceFile->uri) !=
-						pathutil::toAbsoluteUri(definitionStart.sourceFile->uri) ||
+				if (patternStart.sourceFile->canonicalPath != definitionStart.sourceFile->canonicalPath ||
 					patternStart.sourceFileLineIndex != definitionStart.sourceFileLineIndex) {
 					continue;
 				}
@@ -797,8 +798,8 @@ static std::string makeSelectionKey(const ::Range &range) {
 	if (!start.sourceFile || !end.sourceFile)
 		return {};
 	std::ostringstream key;
-	key << pathutil::toAbsoluteUri(start.sourceFile->uri) << ':' << start.sourceFileLineIndex << ':' << start.column << '-'
-		<< end.sourceFileLineIndex << ':' << end.column;
+	key << pathutil::toAbsoluteUri(start.sourceFile->canonicalPath) << ':' << start.sourceFileLineIndex << ':' << start.column
+		<< '-' << end.sourceFileLineIndex << ':' << end.column;
 	return key.str();
 }
 

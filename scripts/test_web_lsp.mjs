@@ -24,8 +24,12 @@ function send(method, params, request = false) {
   assert(!messages.some(value => value.error), JSON.stringify(messages));
   if (request) return messages.find(value => value.id === id).result;
 }
-function initialize(text) {
+function imports(files) {
+  assert.equal(module.ccall("dynlex_web_set_import_sources", "number", ["string"], [JSON.stringify(files)]), 0);
+}
+function initialize(text, files = {}) {
   module.ccall("dynlex_web_init", null, [], []);
+  imports(files);
   notifications = [];
   send("initialize", { rootUri: "file:///workspace", capabilities: {}, initializationOptions: { dynlex: {
     analysisProfiles: [{ target: "cpu" }, { target: "spirv", shaderStage: "fragment" }],
@@ -64,3 +68,30 @@ edit(edited + implicit.replace('"discard", item', '"discard", 0'), true);
 edit(edited + implicit);
 send("textDocument/didClose", { textDocument: { uri } });
 console.log("WebAssembly LSP edits preserve overloads, failed lookups, classification, profiles and fresh-analysis parity.");
+
+const helperUri = "file:///workspace/helper.dl";
+const original = "answer means: 42\r\n";
+const main = 'import ./helper.dl\n@intrinsic("discard", answer)\n';
+const files = { "helper.dl": original, "unimported.dl": "private means: 99\n" };
+initialize(main, files);
+const read = documentUri => send("dynlex/readDocument", { uri: documentUri }, true);
+assert.equal(read(helperUri), original);
+const latest = "answer means: 42 # café λ in the current workspace\r\n";
+files["helper.dl"] = latest;
+imports(files);
+send("textDocument/didChange", { textDocument: { uri, version: ++version },
+  contentChanges: [{ text: main.replace("answer)", "answer) # refresh") }] });
+assert.equal(read(helperUri), latest, "Semantic reuse returned an older workspace snapshot");
+send("textDocument/didChange", { textDocument: { uri, version: ++version },
+  contentChanges: [{ text: main + "import ./missing.dl\n" }] });
+assert.equal(read(helperUri), latest, "An incomplete import hid a known workspace source");
+const unsaved = "answer means: 43\r\n";
+send("textDocument/didOpen", { textDocument: { uri: helperUri, languageId: "dynlex", version: 1, text: unsaved } });
+assert.equal(read("file:///workspace/./helper.dl"), unsaved, "An equivalent URI lost the open document");
+send("textDocument/didClose", { textDocument: { uri: helperUri } });
+assert.equal(read(helperUri), latest);
+assert.equal(read("file:///workspace/unimported.dl"), null, "Source reads escaped the imported-file boundary");
+delete files["helper.dl"];
+imports(files);
+assert.equal(read(helperUri), null, "A deleted workspace source returned stale text");
+console.log("WebAssembly source reads preserve current workspace bytes, open aliases and partial imports.");

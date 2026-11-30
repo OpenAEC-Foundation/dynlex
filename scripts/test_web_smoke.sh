@@ -11,6 +11,7 @@ fi
 
 "$SCRIPT_DIR/build_web.sh"
 node "$PROJECT_DIR/tests/web/smoke.mjs" "$PROJECT_DIR/build-web"
+node "$SCRIPT_DIR/test_web_lsp.mjs" "$PROJECT_DIR/build-web/dynlex_web.js"
 node "$PROJECT_DIR/tests/web/debug_static_values.mjs" "$PROJECT_DIR/build-web"
 node "$PROJECT_DIR/tests/web/shader_vertex_inputs.mjs" "$PROJECT_DIR/build-web"
 node "$PROJECT_DIR/tests/web/shader_uniforms.mjs" "$PROJECT_DIR/build-web"
