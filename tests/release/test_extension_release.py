@@ -3,32 +3,26 @@
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
-import tempfile
 import unittest
+
+from git_repository_fixture import copy_repository, git, repository_snapshot
 
 
 PROJECT = Path(__file__).resolve().parents[2]
 
 
 class ExtensionReleaseRefTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        names = ("scripts/verify-extension-release.sh", "scripts/update-version.mjs", "metadata/VERSION",
+                 "vscode-extension/package.json", "vscode-extension/package-lock.json",
+                 "tools/wgsl-translator/Cargo.toml", "tools/wgsl-translator/Cargo.lock")
+        cls.snapshot = repository_snapshot(cls, {name: (PROJECT / name).read_bytes() for name in names})
+        git(cls.snapshot, "tag", "v2026.49.0")
+
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="dynlex-extension-release-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        for name in ("scripts/verify-extension-release.sh", "scripts/update-version.mjs", "metadata/VERSION",
-                     "vscode-extension/package.json", "vscode-extension/package-lock.json",
-                     "tools/wgsl-translator/Cargo.toml", "tools/wgsl-translator/Cargo.lock"):
-            target = self.root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(PROJECT / name, target)
-        self.git("init", "--initial-branch=master")
-        self.git("config", "user.name", "Release test")
-        self.git("config", "user.email", "release-test@example.invalid")
-        self.git("add", ".")
-        self.git("commit", "-m", "Release")
-        self.git("tag", "v2026.49.0")
+        self.root = copy_repository(self, self.snapshot)
         binary_directory = self.root / "bin"
         binary_directory.mkdir()
         gh = binary_directory / "gh"
@@ -40,7 +34,7 @@ class ExtensionReleaseRefTests(unittest.TestCase):
                             "MOCK_RELEASE_STATE": "v2026.49.0\tfalse\ttrue"}
 
     def git(self, *arguments):
-        subprocess.run(["git", *arguments], cwd=self.root, capture_output=True, check=True)
+        git(self.root, *arguments)
 
     def verify(self, accepted, message=""):
         result = subprocess.run([os.environ.get("DYNLEX_TEST_BASH", "bash"),
