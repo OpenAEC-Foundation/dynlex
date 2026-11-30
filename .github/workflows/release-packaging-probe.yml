@@ -1,5 +1,8 @@
 name: Windows packaging relocation probe
-on: workflow_dispatch
+on:
+  push:
+    branches: [release49-windows-packaging]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
