@@ -15,83 +15,51 @@ def run_suite_script(shell, root, name, source, *arguments):
                           capture_output=True, text=True, timeout=10)
 
 
-def check_fixture_partitions(source, shell):
-    start = source.index('run_fixture_tests() {\n')
-    end = source.index('\nreturn 0\n}', start) + len('\nreturn 0\n}')
-    fixture_runner = source[start:end]
-    with tempfile.TemporaryDirectory(prefix='dynlex-fixture-partitions-') as temporary:
-        root = Path(temporary)
-        names = ('alpha', 'beta', 'delta', 'epsilon', 'gamma', 'iota', 'kappa', 'theta', 'zeta')
-        for name in names:
-            fixture = root / name
-            fixture.mkdir()
-            (fixture / 'main.dl').write_text('@intrinsic("discard", 0)\n')
-        compiler = root / 'compiler.sh'
-        compiler.write_text('''#!/bin/bash
-source=$1; shift
-while [[ $# -gt 0 ]]; do
-    if [[ "$1" == -o ]]; then output=$2; shift; fi
-    shift
-done
-printf '%s|%s\\n' "$source" "$output" >> "$COMPILE_LOG"
-printf '#!/bin/sh\\nexit 0\\n' > "$output"
-chmod +x "$output"
-''', encoding='utf-8', newline='\n')
-        compiler.chmod(0o755)
-        setup = '''
-set -uo pipefail
-TESTS_DIR=$1; TEST_OUTPUT_DIR=$1/output; COMPILER=$1/compiler.sh
-mkdir "$TEST_OUTPUT_DIR"
-export COMPILE_LOG=$1/compiled
-source "$2/test_fixture_options.sh"
-source "$2/test_suite_groups.sh"
-suite=required; is_windows=false; execution_timeout_scale=1
-RED=""; GREEN=""; YELLOW=""; KNOWN_FAILURES=""
-passed=0; failed=0; skipped=0; failures=(); test_output=""
-now_ms() { printf -v "$1" 0; }
-elapsed_ms_since() { printf -v "$2" 0; }
-append_test_result() { :; }
-append_test_output() { :; }
-normalize_output() { printf '%s' "$1"; }
-run_with_timeout() { shift; "$@"; }
-'''
-        # Keep the output directory outside the fixture glob.
-        setup = setup.replace('TESTS_DIR=$1;', 'TESTS_DIR=$1/fixtures;')
-        fixtures = root / 'fixtures'
-        fixtures.mkdir()
-        for fixture in list(root.glob('*/main.dl')):
-            fixture.parent.rename(fixtures / fixture.parent.name)
-        start = source.index('if [[ "$suite" == required ]]; then\n    ', source.index('source "$SCRIPT_DIR/test_suite_groups.sh"'))
-        plan = source[start:source.index('elif [[ "$suite" == integration ]]; then', start)] + 'fi\n'
-        checks = '\n' + plan + '''
-for worker in "${fixture_workers[@]}"; do wait "$worker" || exit; done
-'''
-        result = run_suite_script(shell, root, "fixture-partitions", setup + fixture_runner + checks,
-                                  Path(__file__).parent.as_posix())
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        rows = [line.split('|') for line in (root / 'compiled').read_text().splitlines()]
-        assert sorted(Path(row[0]).parent.name for row in rows) == \
-            sorted(names), 'fixtures were skipped or compiled twice'
-        assert len({Path(row[1]).parent for row in rows}) == 8, 'eight fixture workers must own distinct executable paths'
-
 
 def main():
     source = Path(__file__).with_name("test.sh").read_text()
     helpers = Path(__file__).with_name("test_suite_groups.sh").read_text()
     shell = os.environ.get("DYNLEX_TEST_BASH", "bash")
-    check_fixture_partitions(source, shell)
     with tempfile.TemporaryDirectory(prefix="dynlex-suite-groups-") as directory:
         root = Path(directory)
         (root / "required-plan.py").write_text('''import sys,time
 from pathlib import Path
 root=Path(sys.argv[1]); name=sys.argv[2]
-if name not in ('data_declaration_cache','ordinary'): raise SystemExit(0)
+if name == 'build_arguments':
+    if not (root/'data_declaration_cache-started').exists():
+        raise SystemExit('build argument checks did not follow the toolchain cases')
+    (root/'build-arguments-started').touch()
+    raise SystemExit(0)
+if name == 'llvm_toolchain':
+    (root/'llvm-started').touch()
+    deadline=time.monotonic()+3
+    while not (root/'data_declaration_cache-started').exists():
+        if time.monotonic()>deadline: raise SystemExit('toolchain checks did not overlap cache work')
+        time.sleep(0.01)
+    raise SystemExit(0)
+if name == 'incremental_compilation':
+    deadline=time.monotonic()+3
+    while not (root/'llvm-started').exists():
+        if time.monotonic()>deadline: raise SystemExit('toolchain checks stayed on the serial tail')
+        time.sleep(0.01)
+    time.sleep(0.2)
+    (root/'incremental-finished').touch()
+    raise SystemExit(0)
+if not (root/'incremental-finished').exists():
+    raise SystemExit('parallel work started before the short incremental check finished')
+if name not in ('data_declaration_cache','elf_binary_guard'):
+    if not (root/'data-finished').exists():
+        raise SystemExit('fixture fanout started before the short cache-edit check finished')
+    raise SystemExit(0)
 (root/(name+'-started')).touch()
-other='ordinary' if name=='data_declaration_cache' else 'data_declaration_cache'
+other='elf_binary_guard' if name=='data_declaration_cache' else 'data_declaration_cache'
 deadline=time.monotonic()+5
 while not (root/(other+'-started')).exists():
     if time.monotonic()>deadline: raise SystemExit('cache-edit checks did not overlap ordinary auxiliary work')
     time.sleep(0.01)
+if name == 'data_declaration_cache':
+    time.sleep(0.2)
+    (root/'data-finished').touch()
 ''')
         rendezvous = root / "rendezvous.py"
         rendezvous.write_text('''import sys,time
@@ -112,28 +80,33 @@ TEST_OUTPUT_DIR=$1
 PYTHON=$2
 passed=11; failed=7; skipped=9; test_output="parent"; failures=(parent)
 '''
-        # Execute the driver's actual early-worker plan. A late or serial
-        # cache-edit check cannot rendezvous with ordinary auxiliary work.
+        # Short cache checks finish before fixture fanout. Cache edits still
+        # rendezvous with the independent binary-guard check during that phase.
         start = source.index('if [[ "$suite" == required ]]; then\n    start_test_group incremental ')
         plan = source[start:source.index('for group in base dependencies native; do', start)]
+        toolchain_checks = ('run_toolchain_checks() {\n' + source.split('run_toolchain_checks() {\n', 1)[1]
+                            .split('\n}\n', 1)[0] + '\n}\n')
         scheduled = '''
 suite=required; SCRIPT_DIR=$TEST_OUTPUT_DIR; PROJECT_DIR=$TEST_OUTPUT_DIR; COMPILER=unused
 run_auxiliary_test() {
     "$PYTHON" "$TEST_OUTPUT_DIR/required-plan.py" "$TEST_OUTPUT_DIR" "$1" || return
     passed=$((passed+1))
 }
+run_fixture_tests() {
+    "$PYTHON" "$TEST_OUTPUT_DIR/required-plan.py" "$TEST_OUTPUT_DIR" fixture
+}
 passed=0; failed=0; skipped=0; test_output=""; failures=()
 '''
         joined = '''
 run_auxiliary_test ordinary || exit
-collect_test_group incremental "$incremental_worker" || exit
-collect_test_group data_declarations "$data_declarations_worker" || exit
+collect_required_tests || exit
+[[ -f "$TEST_OUTPUT_DIR/build-arguments-started" ]] || exit 1
 printf '%s/%s/%s\n' "$passed" "$failed" "$skipped"
 '''
         result = run_suite_script(shell, root, "required-worker-plan",
-                                  setup + helpers + scheduled + plan + joined, sys.executable)
+                                  setup + helpers + scheduled + toolchain_checks + plan + joined, sys.executable)
         assert result.returncode == 0, result.stderr
-        assert result.stdout == "3/0/0\n", result.stdout
+        assert result.stdout == "6/0/0\n", result.stdout
         check = '''
 run_fixture_tests() {
     "$PYTHON" "$TEST_OUTPUT_DIR/rendezvous.py" "$TEST_OUTPUT_DIR" fixture || return
@@ -245,6 +218,8 @@ for partition in 1 2 3; do
 done
 start_test_group incremental completed
 incremental_worker=$test_group_worker
+start_test_group toolchain completed
+toolchain_worker=$test_group_worker
 start_test_group data_declarations completed
 data_declarations_worker=$test_group_worker
 status=0
@@ -253,11 +228,17 @@ printf '%s/%s/%s\n' "$status" "$passed" "$test_output"
 '''
         result = run_suite_script(shell, root, "joined-suite-workers", setup + helpers + joins, sys.executable)
         assert result.returncode == 0, result.stderr
-        expected_join = "17/10/" + "completed output" * 5 + "\n"
+        expected_join = "17/12/" + "completed output" * 6 + "\n"
         assert result.stdout == expected_join, result.stdout
         joins = joins.replace('start_test_group fixture_0 crashed', 'start_test_group fixture_0 completed') \
                      .replace('start_test_group data_declarations completed', 'start_test_group data_declarations crashed')
         result = run_suite_script(shell, root, "failed-cache-edit-worker", setup + helpers + joins, sys.executable)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == expected_join, result.stdout
+
+        joins = joins.replace('start_test_group data_declarations crashed', 'start_test_group data_declarations completed') \
+                     .replace('start_test_group toolchain completed', 'start_test_group toolchain crashed')
+        result = run_suite_script(shell, root, "failed-toolchain-worker", setup + helpers + joins, sys.executable)
         assert result.returncode == 0, result.stderr
         assert result.stdout == expected_join, result.stdout
 

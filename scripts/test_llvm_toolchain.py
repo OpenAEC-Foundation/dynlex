@@ -20,44 +20,48 @@ if not Path(BASH_EXECUTABLE).is_file():
     raise RuntimeError(f"DYNLEX_TEST_BASH does not name a file: {BASH_EXECUTABLE}")
 
 
-def native_path(shell_path: str) -> Path:
+def native_paths(shell_paths: list[str]) -> list[Path]:
     if os.name != "nt":
-        return Path(shell_path)
+        return [Path(path) for path in shell_paths]
     completed = subprocess.run(
-        [BASH_EXECUTABLE, "-c", 'cygpath -w "$1"', BASH_EXECUTABLE, shell_path],
+        [BASH_EXECUTABLE, "-c", 'cygpath -w "$@"', BASH_EXECUTABLE, *shell_paths],
         check=True,
         capture_output=True,
         text=True,
     )
-    return Path(completed.stdout.strip())
+    return [Path(path) for path in completed.stdout.splitlines()]
 
 
 class LlvmToolchainTests(unittest.TestCase):
     def test_native_backend_follows_the_bootstrap_target_under_emulation(self) -> None:
-        for machine, triple, expected in (
+        cases = (
             ("x86_64", "aarch64-pc-windows-msvc", "AArch64"),
             ("arm64", "x86_64-apple-darwin", "X86"),
             ("x86_64", "arm-unknown-linux-gnueabihf", "ARM"),
             ("x86_64", "riscv64-unknown-linux-gnu", "RISCV"),
-        ):
-            with self.subTest(machine=machine, triple=triple):
-                completed = subprocess.run(
-                    [BASH_EXECUTABLE, "-c", '''
+        )
+        completed = subprocess.run(
+            [BASH_EXECUTABLE, "-c", '''
 set -euo pipefail
 uname() {
     if [ "$1" = -m ]; then printf '%s\\n' "$FIXTURE_MACHINE"; else command uname "$@"; fi
 }
 . "$1"
+shift
 fixture_clang() { printf '%s\\n' "$FIXTURE_TRIPLE"; }
 DYNLEX_LLVM_BOOTSTRAP_CC=fixture_clang
-dynlex_host_llvm_target
+while [ "$#" -gt 0 ]; do
+    FIXTURE_MACHINE=$1 FIXTURE_TRIPLE=$2
+    dynlex_host_llvm_target
+    shift 2
+done
 ''',
-                     BASH_EXECUTABLE, str(SCRIPTS_DIR / "llvm_toolchain.sh")],
-                    env=dict(os.environ, FIXTURE_TRIPLE=triple, FIXTURE_MACHINE=machine),
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                self.assertEqual(completed.stdout.strip(), expected)
+             BASH_EXECUTABLE, str(SCRIPTS_DIR / "llvm_toolchain.sh"),
+             *(value for machine, triple, _ in cases for value in (machine, triple))],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(completed.stdout.splitlines(), [expected for _, _, expected in cases])
 
     def test_native_cache_requires_a_registered_native_backend(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-llvm-native-backend-") as directory:
@@ -70,29 +74,31 @@ dynlex_host_llvm_target
                 tool = install / "bin" / name
                 tool.write_text("#!/bin/sh\nexit 0\n", newline="\n")
                 tool.chmod(0o755)
-            header = install / "include/llvm/Config/llvm-config.h"
-            for profile in ("native", "web"):
-                for contents in ("#define LLVM_NATIVE_TARGET LLVMInitializeX86Target\n",
-                                 "/* #undef LLVM_NATIVE_TARGET */\n", None):
-                    with self.subTest(profile=profile, header=contents):
-                        if contents is None:
-                            header.unlink(missing_ok=True)
-                        else:
-                            header.write_text(contents)
-                        completed = subprocess.run(
-                            [BASH_EXECUTABLE, "-c", '''
+            completed = subprocess.run(
+                [BASH_EXECUTABLE, "-c", '''
 set -euo pipefail
 . "$1"
 # Fixture tools are portable shell scripts on every test host.
 DYNLEX_LLVM_HOST_EXECUTABLE_SUFFIX=""
-dynlex_llvm_marker_contents "$3" > "$2/.dynlex-llvm-toolchain"
-if dynlex_llvm_install_is_current "$3" "$2"; then echo CURRENT; else echo STALE; fi
-''', BASH_EXECUTABLE, str(SCRIPTS_DIR / "llvm_toolchain.sh"), str(install), profile],
-                            capture_output=True, text=True,
-                        )
-                        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                        current = profile == "web" or (contents is not None and contents.startswith("#define"))
-                        self.assertEqual(completed.stdout.strip(), "CURRENT" if current else "STALE")
+classify_cache() {
+    if dynlex_llvm_install_is_current "$1" "$2"; then echo CURRENT; else echo STALE; fi
+}
+for profile in native web; do
+    dynlex_llvm_marker_contents "$profile" > "$2/.dynlex-llvm-toolchain"
+    header="$2/include/llvm/Config/llvm-config.h"
+    printf '#define LLVM_NATIVE_TARGET LLVMInitializeX86Target\\n' > "$header"
+    classify_cache "$profile" "$2"
+    printf '/* #undef LLVM_NATIVE_TARGET */\\n' > "$header"
+    classify_cache "$profile" "$2"
+    rm "$header"
+    classify_cache "$profile" "$2"
+done
+''', BASH_EXECUTABLE, str(SCRIPTS_DIR / "llvm_toolchain.sh"), str(install)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(completed.stdout.splitlines(),
+                             ["CURRENT", "STALE", "STALE", "CURRENT", "CURRENT", "CURRENT"])
 
     def test_windows_checkout_keeps_shell_inputs_lf_terminated(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-lf-checkout-") as temporary_directory:
@@ -189,10 +195,10 @@ if dynlex_llvm_install_is_current "$3" "$2"; then echo CURRENT; else echo STALE;
                     text=True,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                resolved_caches.append(native_path(completed.stdout.strip()))
+                resolved_caches.append(completed.stdout.strip())
 
             expected_cache = primary.resolve() / ".cache" / "llvm-toolchain"
-            self.assertEqual(resolved_caches, [expected_cache, expected_cache])
+            self.assertEqual(native_paths(resolved_caches), [expected_cache, expected_cache])
 
     def test_toolchain_pin_and_cache_layout_have_one_source_of_truth(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-llvm-contract-") as temporary_directory:
@@ -225,7 +231,7 @@ printf '%s\\n' \
             output = completed.stdout.splitlines()
             self.assertEqual(output[:3], [PINNED_REPOSITORY, PINNED_REVISION, "23"])
             self.assertEqual(
-                [native_path(path) for path in output[3:]],
+                native_paths(output[3:]),
                 [
                     cache_directory / "source",
                     cache_directory / "native" / "install",
@@ -423,7 +429,7 @@ printf '%s\n%s\n' "$DYNLEX_LLVM_BOOTSTRAP_CC" "$DYNLEX_LLVM_BOOTSTRAP_CXX"
             )
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertEqual(
-                [native_path(path) for path in completed.stdout.splitlines()],
+                native_paths(completed.stdout.splitlines()),
                 [
                     configured_directory / "clang.exe",
                     configured_directory / "clang++.exe",

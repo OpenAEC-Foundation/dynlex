@@ -3,6 +3,7 @@
 
 import ast
 import ctypes
+import inspect
 import os
 from pathlib import Path
 import signal
@@ -12,11 +13,12 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
+from test_process_runner import kill_posix_tree
 
 
-def check_exited_process_group(source):
+def check_exited_process_group():
     """Darwin rejects killpg after all members have already become zombies."""
-    program = source.split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+    program = inspect.getsource(kill_posix_tree)
     helper = next(node for node in ast.parse(program).body
                   if isinstance(node, ast.FunctionDef) and node.name == 'kill_posix_tree')
     alive = {100, 101, 102}
@@ -70,7 +72,7 @@ def running(pid):
 def main():
     project = Path(__file__).resolve().parents[1]
     source = (project / "scripts" / "test.sh").read_text(encoding="utf-8")
-    check_exited_process_group(source)
+    check_exited_process_group()
     wrapper = "run_with_timeout() {" + source.split("run_with_timeout() {", 1)[1].split('\nif [[ "$run_only"', 1)[0]
     shell = os.environ.get("DYNLEX_TEST_BASH", "bash")
     with tempfile.TemporaryDirectory(prefix="dynlex-nested-timeout-") as temporary:

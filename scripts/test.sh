@@ -19,7 +19,6 @@ for arg in "$@"; do
     esac
 done
 TESTS_DIR="$PROJECT_DIR/tests/$suite"
-source "$SCRIPT_DIR/test_fixture_options.sh"
 
 is_windows=false
 execution_timeout_scale=1
@@ -109,29 +108,6 @@ append_test_result() {
     fi
 }
 
-normalize_output() {
-    local text="${1//$'\r'/}"
-    printf '%s' "$text"
-}
-
-normalize_diagnostics() {
-    [[ -n "$1" ]] || return 0
-    local reject_line_numbers="${2:-false}"
-    local arguments=("$PROJECT_DIR")
-    if [[ "$reject_line_numbers" == "true" ]]; then
-        arguments+=("--reject-line-numbers")
-    fi
-    printf "%s" "$1" | python3 -B "$SCRIPT_DIR/diagnostic_expectations.py" "${arguments[@]}"
-}
-
-render_output_difference() {
-    diff -u \
-        --label expected \
-        --label actual \
-        <(printf "%s\n" "$1") \
-        <(printf "%s\n" "$2") | head -n 40 || true
-}
-
 run_with_timeout() {
     local seconds="$1"
     shift
@@ -166,224 +142,7 @@ run_with_timeout() {
         esac
         shift 2
     done
-    python3 - "$seconds" "$arguments_file" "$standard_input_file" "$standard_input_bytes_file" "$working_directory_file" "$environment_file" "$PROJECT_DIR" "$isolate_temporaries" "$stream_output" "$@" <<'PY'
-import atexit
-import os
-from pathlib import Path
-import re
-import signal
-import subprocess
-import sys
-import tempfile
-
-timeout_seconds = int(sys.argv[1])
-arguments_file = sys.argv[2]
-standard_input_file = sys.argv[3]
-standard_input_bytes_file = sys.argv[4]
-working_directory_file = sys.argv[5]
-environment_file = sys.argv[6]
-project_directory = Path(sys.argv[7])
-isolate_temporaries = sys.argv[8] == "true"
-stream_output = sys.argv[9] == "true"
-cmd = sys.argv[10:]
-if arguments_file:
-    data = Path(arguments_file).read_bytes()
-    argument_lines = [] if not data else data.split(b"\n")
-    if argument_lines and argument_lines[-1] == b"":
-        argument_lines.pop()
-    for index, line in enumerate(argument_lines, start=1):
-        if line.endswith(b"\r"):
-            line = line[:-1]
-        if b"\0" in line:
-            sys.stderr.write(f"NUL byte in argument metadata line {index}\n")
-            sys.exit(125)
-        try:
-            cmd.append(line.decode("utf-8"))
-        except UnicodeDecodeError as error:
-            sys.stderr.write(f"Invalid UTF-8 in argument metadata line {index}: {error}\n")
-            sys.exit(125)
-standard_input = None
-if standard_input_file:
-    standard_input = Path(standard_input_file).read_bytes()
-if standard_input_bytes_file:
-    if standard_input is not None:
-        sys.stderr.write("Only one standard-input metadata file may be used\n")
-        sys.exit(125)
-    standard_input = bytearray()
-    for token in Path(standard_input_bytes_file).read_text(encoding="ascii").split():
-        fields = token.split("*")
-        if len(fields) > 2 or len(fields[0]) != 2:
-            sys.stderr.write(f"Invalid standard-input byte token: {token}\n")
-            sys.exit(125)
-        try:
-            value = int(fields[0], 16)
-            count = int(fields[1], 10) if len(fields) == 2 else 1
-        except ValueError:
-            sys.stderr.write(f"Invalid standard-input byte token: {token}\n")
-            sys.exit(125)
-        if count < 1:
-            sys.stderr.write(f"Invalid standard-input byte count: {token}\n")
-            sys.exit(125)
-        standard_input.extend(bytes([value]) * count)
-    standard_input = bytes(standard_input)
-
-working_directory = None
-if working_directory_file:
-    try:
-        working_directory_text = Path(working_directory_file).read_text(encoding="utf-8")
-    except UnicodeDecodeError as error:
-        sys.stderr.write(f"Invalid UTF-8 in working-directory metadata: {error}\n")
-        sys.exit(125)
-    working_directory_text = working_directory_text.rstrip("\r\n")
-    if not working_directory_text or "\n" in working_directory_text or "\r" in working_directory_text or "\0" in working_directory_text:
-        sys.stderr.write("Working-directory metadata must contain one non-empty path\n")
-        sys.exit(125)
-    working_directory = Path(working_directory_text)
-    if not working_directory.is_absolute():
-        working_directory = project_directory / working_directory
-    if not working_directory.is_dir():
-        sys.stderr.write(f"Test working directory does not exist: {working_directory}\n")
-        sys.exit(125)
-
-process_environment = None
-if environment_file:
-    try:
-        environment_lines = Path(environment_file).read_text(encoding="utf-8").splitlines()
-    except UnicodeDecodeError as error:
-        sys.stderr.write(f"Invalid UTF-8 in environment metadata: {error}\n")
-        sys.exit(125)
-    process_environment = os.environ.copy()
-    configured_names = set()
-    for index, line in enumerate(environment_lines, start=1):
-        if "\0" in line:
-            sys.stderr.write(f"NUL byte in environment metadata line {index}\n")
-            sys.exit(125)
-        name, separator, value = line.partition("=")
-        if not separator or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
-            sys.stderr.write(f"Invalid environment metadata line {index}\n")
-            sys.exit(125)
-        if name in configured_names:
-            sys.stderr.write(f"Duplicate environment variable {name} on line {index}\n")
-            sys.exit(125)
-        configured_names.add(name)
-        process_environment[name] = value
-
-if isolate_temporaries:
-    temporary_root = tempfile.TemporaryDirectory(prefix="dynlex-test-suite-")
-    atexit.register(temporary_root.cleanup)
-    if process_environment is None:
-        process_environment = os.environ.copy()
-    temporary_path = Path(temporary_root.name).as_posix()
-    process_environment.update({name: temporary_path for name in ("TMPDIR", "TMP", "TEMP")})
-
-popen_options = {
-    "stdout": None if stream_output else subprocess.PIPE,
-    # The suite compares combined output. Capture one pipe rather than replaying
-    # two streams in an order determined by this Python process's buffering.
-    "stderr": subprocess.STDOUT,
-}
-if standard_input is not None:
-    popen_options["stdin"] = subprocess.PIPE
-if working_directory is not None:
-    popen_options["cwd"] = working_directory
-if process_environment is not None:
-    popen_options["env"] = process_environment
-sys.path.insert(0, str(project_directory / "scripts"))
-from process_error_mode import unattended_child_processes
-with unattended_child_processes():
-    if os.name == "nt":
-        from windows_test_job import WindowsTestJob
-        job = WindowsTestJob()
-        atexit.register(job.close)
-        process = job.start(cmd, **popen_options)
-    else:
-        process = subprocess.Popen(cmd, start_new_session=True, **popen_options)
-
-def kill_posix_tree(pid):
-    # Nested watchdogs create separate sessions. Freeze the tree before killing
-    # parents so their descendants cannot fork or be reparented during discovery.
-    tracked = set()
-    try:
-        try:
-            os.killpg(pid, signal.SIGSTOP)
-        except ProcessLookupError:
-            pass
-        while True:
-            snapshot = subprocess.run(
-                ["ps", "-axo", "pid=,ppid=,pgid="],
-                capture_output=True, text=True, check=True,
-            )
-            rows = [tuple(map(int, row.split())) for row in snapshot.stdout.splitlines()]
-            descendants = tracked | {pid} | {child for child, _, group in rows if group == pid}
-            while True:
-                children = {child for child, parent, _ in rows if parent in descendants}
-                if children <= descendants:
-                    break
-                descendants.update(children)
-            newly_found = descendants - tracked
-            if not newly_found:
-                break
-            for child in newly_found:
-                try:
-                    os.kill(child, signal.SIGSTOP)
-                except ProcessLookupError:
-                    pass
-            tracked.update(newly_found)
-    finally:
-        # Every discovered process is stopped, so it cannot fork during cleanup.
-        # Signal each PID once; Darwin rejects a second group kill when only
-        # zombies remain in that group.
-        for child in tracked:
-            try:
-                os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-try:
-    output, _ = process.communicate(input=standard_input, timeout=timeout_seconds)
-except subprocess.TimeoutExpired:
-    termination_error = b""
-    if os.name == "nt":
-        job.terminate()
-    else:
-        kill_posix_tree(process.pid)
-
-    try:
-        output, _ = process.communicate(timeout=5)
-    except subprocess.TimeoutExpired as cleanup_timeout:
-        if process.poll() is None:
-            process.kill()
-        if not stream_output:
-            process.stdout.close()
-        process.wait(timeout=5)
-        output = cleanup_timeout.output or b""
-        termination_error += b"Timed-out process tree did not release its output pipes\n"
-
-    if output:
-        sys.stdout.buffer.write(output)
-        sys.stdout.buffer.flush()
-    if termination_error:
-        sys.stderr.buffer.write(termination_error)
-        sys.exit(125)
-    sys.exit(124)
-
-if output:
-    sys.stdout.buffer.write(output)
-    sys.stdout.buffer.flush()
-if process.returncode < 0:
-    signal_number = -process.returncode
-    if signal_number <= 127:
-        sys.exit(128 + signal_number)
-    sys.stderr.write(f"Process terminated by signal {signal_number}\n")
-    sys.exit(125)
-if process.returncode > 255:
-    status = process.returncode & 0xFFFFFFFF
-    if status == 0xC0000409:
-        sys.exit(134)
-    sys.stderr.write(f"Process terminated with Windows status 0x{status:08X}\n")
-    sys.exit(125)
-sys.exit(process.returncode)
-PY
+    python3 -B "$PROJECT_DIR/scripts/test_process_runner.py" "$seconds" "$arguments_file" "$standard_input_file" "$standard_input_bytes_file" "$working_directory_file" "$environment_file" "$PROJECT_DIR" "$isolate_temporaries" "$stream_output" "$@"
 }
 
 if [[ "$run_only" != "true" ]]; then
@@ -422,300 +181,21 @@ trap cleanup_test_output EXIT
 now_ms total_start_ms
 
 run_fixture_tests() {
-local fixture_shard=${1:-0} fixture_shards=${2:-1} fixture_index=0
-local TEST_OUTPUT_DIR="$TEST_OUTPUT_DIR/fixtures-$fixture_shard"
-mkdir -p "$TEST_OUTPUT_DIR" || return
-for test_dir in "$TESTS_DIR"/*/; do
-    fixture_index=$((fixture_index + 1))
-    [[ $(((fixture_index - 1) % fixture_shards)) == "$fixture_shard" ]] || continue
-    now_ms test_start_ms
-    test_dir="${test_dir%/}"
-    test_name="${test_dir##*/}"
-    echo "Testing $test_name..."
-    source_file="$test_dir/main.dl"
-    expected_file="$test_dir/expected.txt"
-    output_binary="$TEST_OUTPUT_DIR/main.out"
-    stack_limit_file="$test_dir/stack_limit_kb.txt"
-    arguments_file="$test_dir/arguments.txt"
-    standard_input_file="$test_dir/standard_input.txt"
-    standard_input_bytes_file="$test_dir/standard_input.bytes"
-    working_directory_file="$test_dir/working_directory.txt"
-    environment_file="$test_dir/environment.txt"
-    expected_runtime_failure_file="$test_dir/expected_runtime_failure.txt"
-    if [[ "$is_windows" == "true" ]]; then
-        output_binary="$TEST_OUTPUT_DIR/main.exe"
-    fi
-
-    if [[ ! -f "$source_file" ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "missing main.dl" "$test_elapsed_ms"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-
-    expected_diagnostics_file="$test_dir/expected_diagnostics.txt"
-    expected_diagnostics=""
-    normalized_expected_diagnostics=""
-    has_expected_diagnostics=false
-    if [[ -f "$expected_diagnostics_file" ]]; then
-        expected_diagnostics=$(<"$expected_diagnostics_file")
-        normalized_expected_diagnostics=$(normalize_diagnostics "$expected_diagnostics" true 2>&1)
-        expected_diagnostics_exit=$?
-        if [[ $expected_diagnostics_exit -ne 0 ]]; then
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            append_test_result "FAIL" "$RED" "$test_name" "invalid expected diagnostics" "$test_elapsed_ms"
-            append_test_output "  $normalized_expected_diagnostics"
-            ((failed++))
-            failures+=("$test_name")
-            continue
-        fi
-        has_expected_diagnostics=true
-    fi
-
-    # Integration applications include the optimizing backend's work on libraries.
-    compile_timeout=10
-    if [[ "$suite" == integration ]]; then
-        compile_timeout=30
-    fi
-    # Native Windows compiler processes have higher startup and I/O overhead.
-    if [[ "$is_windows" == "true" ]]; then
-        compile_timeout=$((compile_timeout * 2))
-    fi
-    if [[ -f "$test_dir/compile_timeout_seconds.txt" ]] &&
-        ! compile_timeout=$(dynlex_fixture_compile_timeout "$test_dir" "$compile_timeout"); then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "invalid compile_timeout_seconds.txt" "$test_elapsed_ms"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-    rm -f "$output_binary"
-    compile_command=("$COMPILER" "$source_file" -o "$output_binary")
-    if [[ "$suite" == required ]]; then
-        compile_command+=(--no-incremental)
-    fi
-    if [[ -f "$stack_limit_file" && "$is_windows" != "true" ]]; then
-        stack_limit_kb=$(<"$stack_limit_file")
-        if [[ ! "$stack_limit_kb" =~ ^[1-9][0-9]*$ ]]; then
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            append_test_result "FAIL" "$RED" "$test_name" "invalid stack_limit_kb.txt" "$test_elapsed_ms"
-            ((failed++))
-            failures+=("$test_name")
-            continue
-        fi
-        compile_output=$( (ulimit -s "$stack_limit_kb"; run_with_timeout "$compile_timeout" "${compile_command[@]}") 2>&1)
-    else
-        compile_output=$(run_with_timeout "$compile_timeout" "${compile_command[@]}" 2>&1)
-    fi
-    compile_exit=$?
-    if [[ $compile_exit -eq 124 ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "compilation timed out" "$test_elapsed_ms"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-    if [[ $compile_exit -eq 125 ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "compiler terminated abnormally" "$test_elapsed_ms"
-        [[ -n "$compile_output" ]] && append_test_output "  $compile_output"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-    if [[ $compile_exit -ge 128 ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        signal=$((compile_exit - 128))
-        append_test_result "FAIL" "$RED" "$test_name" "compiler crashed with signal ${signal}" "$test_elapsed_ms"
-        [[ -n "$compile_output" ]] && append_test_output "  $compile_output"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-    output_binary_exists=false
-    if [[ -f "$output_binary" ]]; then
-        output_binary_exists=true
-    fi
-    if [[ "$is_windows" != "true" && ! -x "$output_binary" ]]; then
-        output_binary_exists=false
-    fi
-
-    normalized_compile_output=$(normalize_diagnostics "$compile_output")
-
-    if [[ "$normalized_compile_output" != "$normalized_expected_diagnostics" ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        if [[ "$has_expected_diagnostics" == "true" ]]; then
-            append_test_result "FAIL" "$RED" "$test_name" "diagnostics mismatch" "$test_elapsed_ms"
-            append_test_output "  Compiler exit:        $compile_exit"
-            append_test_output "  Expected diagnostics: $(head -c 400 <<< "$expected_diagnostics")"
-            append_test_output "  Actual diagnostics:   $(head -c 400 <<< "$compile_output")"
-        else
-            append_test_result "FAIL" "$RED" "$test_name" "unexpected diagnostics" "$test_elapsed_ms"
-            append_test_output "  Compiler exit:      $compile_exit"
-            append_test_output "  Actual diagnostics: $(head -c 400 <<< "$compile_output")"
-        fi
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-
-    if [[ $compile_exit -ne 0 || "$output_binary_exists" != "true" ]]; then
-        if [[ "$has_expected_diagnostics" == "true" && ! -f "$expected_file" ]]; then
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            append_test_result "PASS" "$GREEN" "$test_name" "" "$test_elapsed_ms"
-            ((passed++))
-        else
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            if [[ "$output_binary_exists" != "true" ]]; then
-                append_test_result "FAIL" "$RED" "$test_name" "compiler exited $compile_exit without runnable output" "$test_elapsed_ms"
-            else
-                append_test_result "FAIL" "$RED" "$test_name" "compilation failed" "$test_elapsed_ms"
-            fi
-            [[ -n "$compile_output" ]] && append_test_output "  $compile_output"
-            ((failed++)) || true
-            failures+=("$test_name")
-        fi
-        continue
-    fi
-
-    # Compilation succeeded but this test only expected diagnostics from a failed compile
-    if [[ "$has_expected_diagnostics" == "true" && ! -f "$expected_file" ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "expected compile diagnostics without runnable output, but compilation succeeded" "$test_elapsed_ms"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-
-    # Run with the platform-scaled five-second base timeout.
-    run_command=(run_with_timeout $((5 * execution_timeout_scale)))
-    if [[ -f "$arguments_file" ]]; then
-        run_command+=(--arguments-file "$arguments_file")
-    fi
-    if [[ -f "$standard_input_file" ]]; then
-        run_command+=(--standard-input-file "$standard_input_file")
-    fi
-    if [[ -f "$standard_input_bytes_file" ]]; then
-        run_command+=(--standard-input-bytes-file "$standard_input_bytes_file")
-    fi
-    if [[ -f "$working_directory_file" ]]; then
-        run_command+=(--working-directory-file "$working_directory_file")
-    fi
-    if [[ -f "$environment_file" ]]; then
-        run_command+=(--environment-file "$environment_file")
-    fi
-    actual_output=$("${run_command[@]}" "$output_binary" 2>&1)
-    run_exit=$?
-    if [[ $run_exit -eq 124 ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "execution timed out" "$test_elapsed_ms"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-    if [[ $run_exit -eq 125 ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "program terminated abnormally" "$test_elapsed_ms"
-        [[ -n "$actual_output" ]] && append_test_output "  $actual_output"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-    if [[ -f "$expected_runtime_failure_file" ]]; then
-        expected_runtime_failure=$(tr -d '\r\n' < "$expected_runtime_failure_file")
-        case "$expected_runtime_failure" in
-        abort)
-            if [[ "$is_windows" == "true" ]]; then
-                expected_run_exit=134
-            else
-                expected_run_exit=$(python3 -c 'import signal; print(128 + signal.SIGABRT)')
-            fi
-            ;;
-        exit:[0-9]*)
-            expected_run_exit="${expected_runtime_failure#exit:}"
-            if [[ "$expected_run_exit" -gt 255 ]]; then
-                elapsed_ms_since "$test_start_ms" test_elapsed_ms
-                append_test_result "FAIL" "$RED" "$test_name" "invalid exit status: $expected_run_exit" "$test_elapsed_ms"
-                ((failed++))
-                failures+=("$test_name")
-                continue
-            fi
-            ;;
-        *)
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            append_test_result \
-                "FAIL" "$RED" "$test_name" \
-                "invalid expected_runtime_failure.txt: $expected_runtime_failure" "$test_elapsed_ms"
-            ((failed++))
-            failures+=("$test_name")
-            continue
-            ;;
-        esac
-        if [[ $run_exit -eq $expected_run_exit ]]; then
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            append_test_result "PASS" "$GREEN" "$test_name" "expected runtime failure" "$test_elapsed_ms"
-            ((passed++))
-        else
-            elapsed_ms_since "$test_start_ms" test_elapsed_ms
-            append_test_result \
-                "FAIL" "$RED" "$test_name" \
-                "expected runtime failure exit $expected_run_exit, got $run_exit" "$test_elapsed_ms"
-            [[ -n "$actual_output" ]] && append_test_output "  $actual_output"
-            ((failed++))
-            failures+=("$test_name")
-        fi
-        continue
-    fi
-    if [[ $run_exit -ne 0 ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "runtime error, exit $run_exit" "$test_elapsed_ms"
-        append_test_output "  $actual_output"
-        ((failed++))
-        failures+=("$test_name")
-        continue
-    fi
-
-    # Compare
-    expected_output=""
-    if [[ -f "$expected_file" ]]; then
-        expected_output=$(normalize_output "$(<"$expected_file")")
-    fi
-    normalized_actual_output=$(normalize_output "$actual_output")
-    if [[ "$normalized_actual_output" == "$expected_output" ]]; then
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "PASS" "$GREEN" "$test_name" "" "$test_elapsed_ms"
-        ((passed++))
-    else
-        elapsed_ms_since "$test_start_ms" test_elapsed_ms
-        append_test_result "FAIL" "$RED" "$test_name" "output mismatch" "$test_elapsed_ms"
-        append_test_output "$(render_output_difference "$expected_output" "$normalized_actual_output")"
-        ((failed++))
-        failures+=("$test_name")
-    fi
-done
-return 0
+    local fixture_shard=${1:-0} fixture_shards=${2:-1}
+    local fixture_directory="$TEST_OUTPUT_DIR/fixtures-$fixture_shard"
+    python3 -B "$SCRIPT_DIR/fixture_runner.py" \
+        "$PROJECT_DIR" "$COMPILER" "$TESTS_DIR" "$fixture_directory" "$suite" \
+        "$fixture_shard" "$fixture_shards" "$fixture_directory/results" || return "$?"
+    collect_test_results "$fixture_directory/results"
 }
 
 source "$SCRIPT_DIR/test_suite_groups.sh"
-
-# Run fixtures concurrently with the independent auxiliary checks in the short gate.
-# Integration checks keep their existing single-group memory budget.
-if [[ "$suite" == required ]]; then
-    fixture_workers=()
-    for partition in 0 1 2 3 4 5 6 7; do
-        start_test_group "fixture_$partition" run_fixture_tests "$partition" 8
-        fixture_workers+=("$test_group_worker")
-    done
-elif [[ "$suite" == integration ]]; then
-    run_fixture_tests
-fi
 
 run_auxiliary_test() {
     local test_name="$1"
     local test_suite=integration
     case "$test_name" in
-    elf_binary_guard|dl_file_discovery|fixture_compile_budget|required_focus|suite_groups|diagnostic_expectations|process_error_mode|dependency_installer|runtime_feature_macros|embedded_directory|project_version|llvm_toolchain|build_arguments|entrypoint_checker|numeric_literals|class_layout|incremental_compilation|incremental_required_schedule|incremental_cache_entries|data_declaration_cache|data_declaration_schedule|cache_codec|import_root_consistency|pattern_precedence|associative_grouping|compiler_stack|nested_timeout|timeout_output|project_package_imports|project_package_manager|benchmark_staging)
+    elf_binary_guard|dl_file_discovery|fixture_compile_budget|fixture_runner|process_runner_contracts|required_focus|suite_groups|diagnostic_expectations|process_error_mode|dependency_installer|runtime_feature_macros|embedded_directory|project_version|llvm_toolchain|build_arguments|entrypoint_checker|numeric_literals|class_layout|incremental_compilation|incremental_required_schedule|incremental_cache_entries|data_declaration_cache|data_declaration_schedule|cache_codec|import_root_consistency|pattern_precedence|associative_grouping|compiler_stack|nested_timeout|timeout_output|project_package_imports|project_package_manager|benchmark_staging)
         test_suite=required ;;
     incremental_regression_base|incremental_regression_dependencies|incremental_regression_native)
         test_suite=compiler-regressions ;;
@@ -753,24 +233,54 @@ run_auxiliary_test() {
     return 0
 }
 
+run_toolchain_checks() {
+    run_auxiliary_test "llvm_toolchain" 10 python3 -B "$SCRIPT_DIR/test_llvm_toolchain.py"
+    run_auxiliary_test "build_arguments" 10 python3 -B "$SCRIPT_DIR/test_build_arguments.py" "$PROJECT_DIR"
+}
+
 if [[ "$suite" == required ]]; then
     start_test_group incremental run_auxiliary_test \
         "incremental_compilation" 30 python3 -B "$SCRIPT_DIR/test_incremental_compilation.py" "$PROJECT_DIR" --required
     incremental_worker=$test_group_worker
-    # Cache-edit checks use private projects and caches. Start them before the
-    # serial auxiliary checks so their subprocess startup stays off that tail.
+    start_test_group toolchain run_toolchain_checks
+    toolchain_worker=$test_group_worker
+    # Finish this short serial edit sequence before fixture and cache-edit
+    # fanout competes for compiler/linker startup within its own time budget.
+    wait "$incremental_worker" || exit "$?"
+fi
+
+if [[ "$suite" == required ]]; then
+    # Keep these short edit sequences ahead of fixture fanout while the
+    # independent source-only guard runs against the checkout.
     start_test_group data_declarations run_auxiliary_test \
         "data_declaration_cache" 30 python3 -B "$SCRIPT_DIR/test_data_declaration_cache.py" "$COMPILER"
     data_declarations_worker=$test_group_worker
+    run_auxiliary_test "elf_binary_guard" 10 python3 -B "$SCRIPT_DIR/test_no_elf_binaries.py"
+    wait "$data_declarations_worker" || exit "$?"
 fi
+
+# Run fixtures concurrently with the independent auxiliary checks in the short gate.
+# Integration checks keep their existing single-group memory budget.
+if [[ "$suite" == required ]]; then
+    fixture_workers=()
+    fixture_partitions=$(python3 -c 'import os; print(min(8, os.cpu_count()))') || exit "$?"
+    for ((partition=0; partition<fixture_partitions; partition++)); do
+        start_test_group "fixture_$partition" run_fixture_tests "$partition" "$fixture_partitions"
+        fixture_workers+=("$test_group_worker")
+    done
+elif [[ "$suite" == integration ]]; then
+    run_fixture_tests
+fi
+
 for group in base dependencies native; do
     run_auxiliary_test "incremental_regression_$group" 600 \
         python3 -B "$SCRIPT_DIR/test_incremental_compilation.py" "$PROJECT_DIR" "--regression-$group"
 done
 
-run_auxiliary_test "elf_binary_guard" 10 python3 -B "$SCRIPT_DIR/test_no_elf_binaries.py"
 run_auxiliary_test "dl_file_discovery" 10 python3 -B "$SCRIPT_DIR/test_dl_files.py"
 run_auxiliary_test "fixture_compile_budget" 10 python3 -B "$SCRIPT_DIR/test_fixture_options.py"
+run_auxiliary_test "fixture_runner" 10 python3 -B "$SCRIPT_DIR/test_fixture_runner.py"
+run_auxiliary_test "process_runner_contracts" 10 python3 -B "$SCRIPT_DIR/test_process_runner_contracts.py"
 run_auxiliary_test "required_focus" 10 python3 -B "$SCRIPT_DIR/test_required_focus.py"
 run_auxiliary_test "suite_groups" 10 python3 -B "$SCRIPT_DIR/test_suite_groups.py"
 run_auxiliary_test "data_declaration_schedule" 10 python3 -B "$SCRIPT_DIR/test_data_declaration_schedule.py"
@@ -793,12 +303,10 @@ else
 fi
 run_auxiliary_test "embedded_directory" 10 python3 -B "$SCRIPT_DIR/test_embedded_directory.py"
 run_auxiliary_test "project_version" 10 python3 -B "$SCRIPT_DIR/test_project_version.py"
-run_auxiliary_test "llvm_toolchain" 10 python3 -B "$SCRIPT_DIR/test_llvm_toolchain.py"
 run_auxiliary_test "entrypoint_checker" 60 python3 -B "$SCRIPT_DIR/test_entrypoint_checker.py" "$COMPILER"
 run_auxiliary_test "numeric_literals" 30 python3 -B "$SCRIPT_DIR/test_numeric_literals.py" "$PROJECT_DIR"
 run_auxiliary_test "class_layout" 30 python3 -B "$SCRIPT_DIR/test_class_layout.py" "$PROJECT_DIR"
 run_auxiliary_test "incremental_module_partition" 30 python3 -B "$SCRIPT_DIR/test_incremental_module_partition.py" "$PROJECT_DIR"
-run_auxiliary_test "build_arguments" 10 python3 -B "$SCRIPT_DIR/test_build_arguments.py" "$PROJECT_DIR"
 run_auxiliary_test "incremental_cache_entries" 600 python3 -B "$SCRIPT_DIR/test_incremental_cache_entries.py" "$PROJECT_DIR"
 run_auxiliary_test "cache_codec" 10 python3 -B "$SCRIPT_DIR/test_cache_codec.py" "$PROJECT_DIR"
 run_auxiliary_test "incremental_compilation_integration" 600 python3 -B "$SCRIPT_DIR/test_incremental_compilation.py" "$PROJECT_DIR" --integration
