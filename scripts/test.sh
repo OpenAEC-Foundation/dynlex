@@ -699,18 +699,6 @@ return 0
 
 source "$SCRIPT_DIR/test_suite_groups.sh"
 
-# Run fixtures concurrently with the independent auxiliary checks in the short gate.
-# Integration checks keep their existing single-group memory budget.
-if [[ "$suite" == required ]]; then
-    fixture_workers=()
-    for partition in 0 1 2 3 4 5 6 7; do
-        start_test_group "fixture_$partition" run_fixture_tests "$partition" 8
-        fixture_workers+=("$test_group_worker")
-    done
-elif [[ "$suite" == integration ]]; then
-    run_fixture_tests
-fi
-
 run_auxiliary_test() {
     local test_name="$1"
     local test_suite=integration
@@ -757,6 +745,24 @@ if [[ "$suite" == required ]]; then
     start_test_group incremental run_auxiliary_test \
         "incremental_compilation" 30 python3 -B "$SCRIPT_DIR/test_incremental_compilation.py" "$PROJECT_DIR" --required
     incremental_worker=$test_group_worker
+    # Finish this short serial edit sequence before fixture and cache-edit
+    # fanout competes for compiler/linker startup within its own time budget.
+    wait "$incremental_worker" || exit "$?"
+fi
+
+# Run fixtures concurrently with the independent auxiliary checks in the short gate.
+# Integration checks keep their existing single-group memory budget.
+if [[ "$suite" == required ]]; then
+    fixture_workers=()
+    for partition in 0 1 2 3 4 5 6 7; do
+        start_test_group "fixture_$partition" run_fixture_tests "$partition" 8
+        fixture_workers+=("$test_group_worker")
+    done
+elif [[ "$suite" == integration ]]; then
+    run_fixture_tests
+fi
+
+if [[ "$suite" == required ]]; then
     # Cache-edit checks use private projects and caches. Start them before the
     # serial auxiliary checks so their subprocess startup stays off that tail.
     start_test_group data_declarations run_auxiliary_test \

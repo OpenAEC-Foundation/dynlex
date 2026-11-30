@@ -61,7 +61,7 @@ run_with_timeout() { shift; "$@"; }
         fixtures.mkdir()
         for fixture in list(root.glob('*/main.dl')):
             fixture.parent.rename(fixtures / fixture.parent.name)
-        start = source.index('if [[ "$suite" == required ]]; then\n    ', source.index('source "$SCRIPT_DIR/test_suite_groups.sh"'))
+        start = source.index('if [[ "$suite" == required ]]; then\n    fixture_workers=()', source.index('source "$SCRIPT_DIR/test_suite_groups.sh"'))
         plan = source[start:source.index('elif [[ "$suite" == integration ]]; then', start)] + 'fi\n'
         checks = '\n' + plan + '''
 for worker in "${fixture_workers[@]}"; do wait "$worker" || exit; done
@@ -85,6 +85,12 @@ def main():
         (root / "required-plan.py").write_text('''import sys,time
 from pathlib import Path
 root=Path(sys.argv[1]); name=sys.argv[2]
+if name == 'incremental_compilation':
+    time.sleep(0.2)
+    (root/'incremental-finished').touch()
+    raise SystemExit(0)
+if not (root/'incremental-finished').exists():
+    raise SystemExit('parallel work started before the short incremental check finished')
 if name not in ('data_declaration_cache','ordinary'): raise SystemExit(0)
 (root/(name+'-started')).touch()
 other='ordinary' if name=='data_declaration_cache' else 'data_declaration_cache'
@@ -112,8 +118,8 @@ TEST_OUTPUT_DIR=$1
 PYTHON=$2
 passed=11; failed=7; skipped=9; test_output="parent"; failures=(parent)
 '''
-        # Execute the driver's actual early-worker plan. A late or serial
-        # cache-edit check cannot rendezvous with ordinary auxiliary work.
+        # The short incremental check finishes before compiler fanout. Cache
+        # edits still rendezvous with ordinary auxiliary work after that phase.
         start = source.index('if [[ "$suite" == required ]]; then\n    start_test_group incremental ')
         plan = source[start:source.index('for group in base dependencies native; do', start)]
         scheduled = '''
@@ -122,12 +128,14 @@ run_auxiliary_test() {
     "$PYTHON" "$TEST_OUTPUT_DIR/required-plan.py" "$TEST_OUTPUT_DIR" "$1" || return
     passed=$((passed+1))
 }
+run_fixture_tests() {
+    "$PYTHON" "$TEST_OUTPUT_DIR/required-plan.py" "$TEST_OUTPUT_DIR" fixture
+}
 passed=0; failed=0; skipped=0; test_output=""; failures=()
 '''
         joined = '''
 run_auxiliary_test ordinary || exit
-collect_test_group incremental "$incremental_worker" || exit
-collect_test_group data_declarations "$data_declarations_worker" || exit
+collect_required_tests || exit
 printf '%s/%s/%s\n' "$passed" "$failed" "$skipped"
 '''
         result = run_suite_script(shell, root, "required-worker-plan",
