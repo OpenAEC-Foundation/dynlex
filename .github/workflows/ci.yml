@@ -151,7 +151,11 @@ jobs:
         run: ccache -s || true
 
   build-and-test-windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -193,7 +197,9 @@ jobs:
         shell: bash
 
       - name: Validate editor document reads
-        run: python3 -B scripts/test_lsp_incremental_config.py
+        run: |
+          python3 -B scripts/test_lsp_file_identity.py
+          python3 -B scripts/test_lsp_incremental_config.py
         shell: bash
 
       - name: Required tests

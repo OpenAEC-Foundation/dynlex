@@ -31,6 +31,18 @@ with tempfile.TemporaryDirectory(prefix='dynlex-package-imports-') as temporary:
     output = root / 'program.out'
     options = ['--cache-dir', str(root / 'compiler-cache')]
     unrelated = Path(temporary).anchor
+    # Keep a body without standard-library imports beside the full library
+    # case, so architecture-specific backend failures have a small reproducer.
+    minimal = root / 'minimal.dl'
+    minimal.write_text('import ui/main.dl\n@intrinsic("discard", @intrinsic("variadic call", "libc", '
+                       '"printf", @intrinsic("type", "int", 32), 1, "%d\\n", answer))\n')
+    minimal_output = root / 'minimal.out'
+    for level in ('-O0', '-O2'):
+        for caching in (['--no-incremental'], ['--cache-dir', str(root / 'minimal-cache')]):
+            subprocess.run([compiler, str(minimal), *caching, level, '-o', str(minimal_output)],
+                           cwd=unrelated, check=True)
+            assert subprocess.check_output([str(minimal_output)], text=True) == '42\n'
+        print(f'Minimal package aliases passed {level}.', flush=True)
     subprocess.run([compiler, str(root / 'main.dl'), *options, '-o', str(output)], cwd=unrelated, check=True)
     assert subprocess.check_output([str(output)], text=True) == '42\n'
     # The language service/dependency inspector uses exactly the same resolver.

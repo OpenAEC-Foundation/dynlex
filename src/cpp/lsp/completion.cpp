@@ -7,6 +7,7 @@
 #include "pattern/pattern_tree/matchProgress.h"
 #include "pattern/pattern_tree/patternElement.h"
 #include "patternTreeNode.h"
+#include "sourceIdentity.h"
 #include "syntaxConfig.h"
 #include "variable.h"
 #include <algorithm>
@@ -186,11 +187,11 @@ std::string normalizeCompletionPatternPrefix(std::string_view prefix) {
 
 SourceFile *completionSourceFile(const CompletionContext &context) {
 	requireCompilerInvariant(context.parseContext != nullptr, "pattern completion requires a parse context");
-	const std::string requestedUri = pathutil::toAbsoluteUri(context.uri);
+	const std::string sourceKey = canonicalSourceKey(context.uri);
 	for (const auto &[ignoredPath, sourceFile] : context.parseContext->importedFiles) {
 		(void)ignoredPath;
 		requireCompilerInvariant(sourceFile != nullptr, "imported source map contains a null source file");
-		if (pathutil::toAbsoluteUri(sourceFile->uri) == requestedUri)
+		if (sourceFile->canonicalPath == sourceKey)
 			return sourceFile;
 	}
 	crashCompilerBug("completion source file is missing from the imported source map");

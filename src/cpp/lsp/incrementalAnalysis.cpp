@@ -3,8 +3,8 @@
 #include "incrementalMatcherCache.h"
 #include "lspAnalysis.h"
 #include "lspFileSystem.h"
-#include "pathUtils.h"
 #include "recordingFileSystem.h"
+#include "sourceIdentity.h"
 #include "sourceSyntax.h"
 #include "llvm/ADT/ScopeExit.h"
 
@@ -173,9 +173,9 @@ LspAnalysisResult analyzeLspDocument(
 }
 
 void addAnalysisTrackingForMain(ImportGraph &graph, const std::string &mainUri, const LspAnalysisResult &result) {
-	graph[mainUri].insert(mainUri);
+	graph[canonicalSourceKey(mainUri)].insert(mainUri);
 	for (const Json *observations : {&result.sources, &result.configurations})
 		for (const auto &[path, _] : observations->items())
-			graph[pathutil::toAbsoluteUri(path)].insert(mainUri);
+			graph[canonicalSourceKey(path)].insert(mainUri);
 }
 } // namespace lsp

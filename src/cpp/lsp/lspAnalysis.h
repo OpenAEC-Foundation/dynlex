@@ -11,6 +11,7 @@ namespace lsp {
 
 using ParseContexts = std::vector<std::shared_ptr<ParseContext>>;
 using ParseContextMap = std::unordered_map<std::string, ParseContexts>;
+// Canonical filesystem identity selects consumers; values retain client main URIs.
 using ImportGraph = std::unordered_map<std::string, std::unordered_set<std::string>>;
 
 class TextDocument;

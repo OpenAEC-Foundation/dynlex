@@ -2577,6 +2577,14 @@ subsequent small publications can reuse the checkpoint.
 
 # LSP Interaction
 
+Import and observation graphs use the source's canonical file identity; their
+consumers retain the client's main-document URI. Editor snapshots share that
+identity across symlinks, directory junctions and Windows short path spellings.
+Equivalent open aliases must provide the same content for a compilation.
+Cursor queries normalize the requested identity once, and source mappings,
+tokens, symbols and completions compare the source's stored canonical path.
+Authored display URIs remain available independently of semantic identity.
+
 The language server retains semantic contexts per main document and analysis
 profile. A new analysis request reloads configuration and validates actual source
 observations, including failed import lookups, content, canonical identity and

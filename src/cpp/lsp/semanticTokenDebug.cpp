@@ -3,7 +3,6 @@
 #include "compileTimeValue.h"
 #include "compiler.h"
 #include "expression.h"
-#include "pathUtils.h"
 #include "pattern/patternReference.h"
 #include "patternMatch.h"
 #include "patternTreeNode.h"
@@ -302,7 +301,7 @@ static std::vector<std::string_view> splitLines(std::string_view text);
 
 std::vector<std::vector<SemanticToken>>
 collectSemanticTokens(ParseContext &context, const SourceFile &source, bool suppressOnFileErrors) {
-	const std::string uri = pathutil::toAbsoluteUri(source.uri);
+	const std::string &sourceKey = source.canonicalPath;
 	int lineCount = source.lineCount();
 	if (!context.hasCompleted(ParseContext::CompilationStage::AnalyzedSections))
 		return {};
@@ -310,9 +309,10 @@ collectSemanticTokens(ParseContext &context, const SourceFile &source, bool supp
 	const bool hasAllPatterns = context.hasCompleted(ParseContext::CompilationStage::ResolvedPatterns);
 
 	if (suppressOnFileErrors) {
-		bool hasErrors = std::any_of(context.diagnostics.begin(), context.diagnostics.end(), [&uri](const ::Diagnostic &d) {
+		bool hasErrors =
+			std::any_of(context.diagnostics.begin(), context.diagnostics.end(), [&sourceKey](const ::Diagnostic &d) {
 			return d.level == ::Diagnostic::Level::Error && d.range.line &&
-				   pathutil::toAbsoluteUri(d.range.line->sourceFile->uri) == uri;
+				   d.range.line->sourceFile->canonicalPath == sourceKey;
 		});
 		if (hasErrors)
 			return {};
@@ -320,11 +320,11 @@ collectSemanticTokens(ParseContext &context, const SourceFile &source, bool supp
 
 	SemanticTokenBuilder builder(lineCount);
 	using MappedRange = std::pair<SourceLocation, SourceLocation>;
-	auto mappedRangeForUri = [&uri](const ::Range &range) -> std::optional<MappedRange> {
+	auto mappedRangeForUri = [&sourceKey](const ::Range &range) -> std::optional<MappedRange> {
 		SourceLocation mappedStart = range.sourceStart();
 		SourceLocation mappedEnd = range.sourceEnd();
-		if (!mappedStart.sourceFile || !mappedEnd.sourceFile || pathutil::toAbsoluteUri(mappedStart.sourceFile->uri) != uri ||
-			pathutil::toAbsoluteUri(mappedEnd.sourceFile->uri) != uri ||
+		if (!mappedStart.sourceFile || !mappedEnd.sourceFile || mappedStart.sourceFile->canonicalPath != sourceKey ||
+			mappedEnd.sourceFile->canonicalPath != sourceKey ||
 			mappedStart.sourceFileLineIndex != mappedEnd.sourceFileLineIndex)
 			return std::nullopt;
 		return MappedRange{mappedStart, mappedEnd};
@@ -444,7 +444,7 @@ collectSemanticTokens(ParseContext &context, const SourceFile &source, bool supp
 	};
 
 	for (CodeLine *line : context.codeLines) {
-		if (pathutil::toAbsoluteUri(line->sourceFile->uri) != uri || !line->expression ||
+		if (line->sourceFile->canonicalPath != sourceKey || !line->expression ||
 			(!hasAllPatterns && (!hasFunctionPatterns || !isInsidePatternDefinition(line))))
 			continue;
 		tokenizeExpression(line->expression, 0);
@@ -453,7 +453,7 @@ collectSemanticTokens(ParseContext &context, const SourceFile &source, bool supp
 	for (CodeLine *line : context.codeLines) {
 		const SyntaxConfig &syntax = syntaxConfigForSourceFile(context, line->sourceFile);
 		std::optional<std::string_view> importPath = extractDirectiveArgument(line->patternText, syntax.importKeyword);
-		if (pathutil::toAbsoluteUri(line->sourceFile->uri) != uri || !importPath)
+		if (line->sourceFile->canonicalPath != sourceKey || !importPath)
 			continue;
 		std::string_view importKeyword = line->patternText.substr(0, syntax.importKeyword.length());
 		addToken(::Range(line, importKeyword), SemanticTokenType::Keyword, false);
@@ -471,7 +471,7 @@ collectSemanticTokens(ParseContext &context, const SourceFile &source, bool supp
 	}
 
 	for (CodeLine *line : context.codeLines) {
-		if (pathutil::toAbsoluteUri(line->sourceFile->uri) != uri || !line->sectionOpening || line->synthetic)
+		if (line->sourceFile->canonicalPath != sourceKey || !line->sectionOpening || line->synthetic)
 			continue;
 		addToken(::Range(line, line->rightTrimmedText), SemanticTokenType::Section, false);
 	}

@@ -22,35 +22,34 @@ static void storeInstantiationSelectionForSection(
 	}
 }
 
-static bool rangeContainsSource(const ::Range &range, const std::string &uri, int line, int character) {
+static bool rangeContainsSource(const ::Range &range, const std::string &sourceKey, int line, int character) {
 	if (!range.line)
 		return false;
 	SourceLocation start = range.sourceStart();
 	SourceLocation end = range.sourceEnd();
 	if (!start.sourceFile || !end.sourceFile)
 		return false;
-	if (pathutil::toAbsoluteUri(start.sourceFile->uri) != uri || start.sourceFileLineIndex != line ||
-		end.sourceFileLineIndex != line) {
+	if (start.sourceFile->canonicalPath != sourceKey || start.sourceFileLineIndex != line || end.sourceFileLineIndex != line) {
 		return false;
 	}
 	return character >= start.column && character < end.column;
 }
 
-static bool rangeContainsSourceForHover(const ::Range &range, const std::string &uri, int line, int character) {
-	if (rangeContainsSource(range, uri, line, character))
+static bool rangeContainsSourceForHover(const ::Range &range, const std::string &sourceKey, int line, int character) {
+	if (rangeContainsSource(range, sourceKey, line, character))
 		return true;
-	if (character > 0 && rangeContainsSource(range, uri, line, character - 1))
+	if (character > 0 && rangeContainsSource(range, sourceKey, line, character - 1))
 		return true;
 	return false;
 }
 
-static VariableReference *findVariableReferenceAt(Section *fromSection, const std::string &uri, int line, int character) {
+static VariableReference *findVariableReferenceAt(Section *fromSection, const std::string &sourceKey, int line, int character) {
 	for (Section *section = fromSection; section; section = section->parent) {
 		for (const auto &[_, refs] : section->variableReferences) {
 			for (VariableReference *reference : refs) {
 				if (!reference)
 					continue;
-				if (rangeContainsSource(reference->range, uri, line, character))
+				if (rangeContainsSource(reference->range, sourceKey, line, character))
 					return reference;
 			}
 		}
@@ -59,7 +58,7 @@ static VariableReference *findVariableReferenceAt(Section *fromSection, const st
 }
 
 static VariableReference *findVariableReferenceInDocument(
-	Section *rootSection, const std::string &uri, int line, int character, Section **outReferenceSection = nullptr
+	Section *rootSection, const std::string &sourceKey, int line, int character, Section **outReferenceSection = nullptr
 ) {
 	if (outReferenceSection)
 		*outReferenceSection = nullptr;
@@ -82,7 +81,7 @@ static VariableReference *findVariableReferenceInDocument(
 			for (VariableReference *reference : refs) {
 				if (!reference)
 					continue;
-				if (!rangeContainsSource(reference->range, uri, line, character))
+				if (!rangeContainsSource(reference->range, sourceKey, line, character))
 					continue;
 				if (outReferenceSection)
 					*outReferenceSection = section;
@@ -315,11 +314,11 @@ struct CursorResolution {
 };
 
 static std::optional<CursorResolution>
-resolveCursorData(ParseContext &context, const std::string &uri, int line, int character) {
+resolveCursorData(ParseContext &context, const std::string &sourceKey, int line, int character) {
 	for (CodeLine *codeLine : context.codeLines) {
-		if (!codeLine || !codeLine->containsSourceLocation(uri, line, character) || !codeLine->expression)
+		if (!codeLine || !codeLine->containsCanonicalSourceLocation(sourceKey, line, character) || !codeLine->expression)
 			continue;
-		int localOffset = codeLine->mapSourceToOffset(uri, line, character);
+		int localOffset = codeLine->mapCanonicalSourceToOffset(sourceKey, line, character);
 		if (localOffset < 0)
 			continue;
 
@@ -340,7 +339,7 @@ resolveCursorData(ParseContext &context, const std::string &uri, int line, int c
 			resolved.definitionAtCursor = expr->variable->definition ? expr->variable->definition : expr->variable;
 			resolved.variableName = expr->variable->name;
 		} else {
-			VariableReference *reference = findVariableReferenceAt(codeLine->section, uri, line, character);
+			VariableReference *reference = findVariableReferenceAt(codeLine->section, sourceKey, line, character);
 			if (reference) {
 				resolved.referenceAtCursor = reference;
 				resolved.definitionAtCursor = reference->definition ? reference->definition : reference;
@@ -364,9 +363,9 @@ std::optional<Location> DynLexServer::onDefinition(const TextDocumentPositionPar
 }
 
 std::optional<Location> DynLexServer::definitionInContext(ParseContext *context, const TextDocumentPositionParams &params) {
+	const std::string sourceKey = canonicalSourceKey(params.textDocument.uri);
 	for (const auto &[path, target] : context->importDefinitions) {
-		const int offset =
-			path.line->mapSourceToOffset(params.textDocument.uri, params.position.line, params.position.character);
+		const int offset = path.line->mapCanonicalSourceToOffset(sourceKey, params.position.line, params.position.character);
 		if (offset >= path.start() && offset < path.end())
 			return Location{pathutil::toAbsoluteUri(target->uri), {}};
 	}
@@ -375,7 +374,7 @@ std::optional<Location> DynLexServer::definitionInContext(ParseContext *context,
 	}
 
 	std::optional<CursorResolution> resolved =
-		resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character);
+		resolveCursorData(*context, sourceKey, params.position.line, params.position.character);
 	if (!resolved.has_value())
 		return std::nullopt;
 	if (resolved->expr && resolved->expr->kind == Expression::Kind::PatternCall && resolved->matchedPattern) {
@@ -419,16 +418,17 @@ std::optional<Hover> DynLexServer::onHover(const TextDocumentPositionParams &par
 }
 
 std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const TextDocumentPositionParams &params) {
+	const std::string sourceKey = canonicalSourceKey(params.textDocument.uri);
 	if (!hasCompilationStage(context, ParseContext::CompilationStage::InferredTypes))
 		return std::nullopt;
 
 	std::optional<CursorResolution> resolved =
-		resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character);
+		resolveCursorData(*context, sourceKey, params.position.line, params.position.character);
 	if (!resolved.has_value() && params.position.character > 0) {
-		resolved = resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character - 1);
+		resolved = resolveCursorData(*context, sourceKey, params.position.line, params.position.character - 1);
 	} else if (resolved.has_value() && !resolved->referenceAtCursor && params.position.character > 0) {
 		std::optional<CursorResolution> previousCharResolved =
-			resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character - 1);
+			resolveCursorData(*context, sourceKey, params.position.line, params.position.character - 1);
 		if (previousCharResolved.has_value() && previousCharResolved->referenceAtCursor)
 			resolved = std::move(previousCharResolved);
 	}
@@ -439,9 +439,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 	for (const ParseContext::SourceTokenAnnotation &annotation : context->sourceTokenAnnotations) {
 		if (annotation.kind != ParseContext::SourceTokenKind::Variable)
 			continue;
-		if (!rangeContainsSourceForHover(
-				annotation.range, params.textDocument.uri, params.position.line, params.position.character
-			))
+		if (!rangeContainsSourceForHover(annotation.range, sourceKey, params.position.line, params.position.character))
 			continue;
 		if (!annotation.range.line || !annotation.range.line->section)
 			continue;
@@ -463,9 +461,8 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 		}
 		ownerSection = findBestSectionForVariableLookup(*context, ownerSection, ownedVariable->definition, variableName);
 		std::string selectionKey = makeSelectionKey(annotation.range);
-		VariableReference *reference = findVariableReferenceAt(
-			annotation.range.line->section, params.textDocument.uri, params.position.line, params.position.character
-		);
+		VariableReference *reference =
+			findVariableReferenceAt(annotation.range.line->section, sourceKey, params.position.line, params.position.character);
 		std::optional<CompileTimeValue> value = lookupHoverConstantValue(
 			sourceVariable, sourceScope, ownerSection, ownedVariable->definition, variableName, selectionKey,
 			selectedInstantiationBySelectionKey
@@ -487,9 +484,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 	for (const ParseContext::SourceTokenAnnotation &annotation : context->sourceTokenAnnotations) {
 		if (annotation.kind != ParseContext::SourceTokenKind::PatternReference)
 			continue;
-		if (!rangeContainsSourceForHover(
-				annotation.range, params.textDocument.uri, params.position.line, params.position.character
-			))
+		if (!rangeContainsSourceForHover(annotation.range, sourceKey, params.position.line, params.position.character))
 			continue;
 		PatternDefinition *definition = findDefinitionBySignature(
 			*context, annotation.referencedPatternType, annotation.range.subString,
@@ -518,9 +513,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 			for (PatternDefinition *definition : section->patternDefinitions) {
 				if (!definition)
 					continue;
-				if (!rangeContainsSource(
-						definition->range, params.textDocument.uri, params.position.line, params.position.character
-					))
+				if (!rangeContainsSource(definition->range, sourceKey, params.position.line, params.position.character))
 					continue;
 				Hover hover;
 				hover.contents = definition->toString();
@@ -572,8 +565,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 					findOwningVariableSection(referenceAtHover->range.line->section, variableDefinition, variableName);
 			if (!ownerSection) {
 				ownerSection = findOwningVariableSectionAtSource(
-					*context, params.textDocument.uri, params.position.line, params.position.character, variableDefinition,
-					variableName
+					*context, sourceKey, params.position.line, params.position.character, variableDefinition, variableName
 				);
 			}
 			if (Section *instantiatedOwner =
@@ -621,7 +613,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 
 	Section *referenceSection = nullptr;
 	VariableReference *referenceAtHover = findVariableReferenceInDocument(
-		context->mainSection, params.textDocument.uri, params.position.line, params.position.character, &referenceSection
+		context->mainSection, sourceKey, params.position.line, params.position.character, &referenceSection
 	);
 	if (!referenceAtHover) {
 		if (definitionHover.has_value())
@@ -684,6 +676,7 @@ void DynLexServer::appendInstantiationsInContext(
 ) {
 	if (!hasCompilationStage(context, ParseContext::CompilationStage::InferredTypes))
 		return;
+	const std::string sourceKey = canonicalSourceKey(params.uri);
 
 	std::vector<Section *> stack{context->mainSection};
 	while (!stack.empty()) {
@@ -699,7 +692,7 @@ void DynLexServer::appendInstantiationsInContext(
 			for (VariableReference *referenceAtHover : refs) {
 				if (!referenceAtHover || !referenceAtHover->range.line || !referenceAtHover->range.line->sourceFile)
 					continue;
-				if (pathutil::toAbsoluteUri(referenceAtHover->range.line->sourceFile->uri) != params.uri)
+				if (referenceAtHover->range.line->sourceFile->canonicalPath != sourceKey)
 					continue;
 
 				std::string variableName = referenceAtHover->name;
@@ -740,7 +733,7 @@ void DynLexServer::appendInstantiationsInContext(
 				for (PatternDefinition *definition : section->patternDefinitions) {
 					if (!definition || !definition->range.line || !definition->range.line->sourceFile)
 						continue;
-					if (pathutil::toAbsoluteUri(definition->range.line->sourceFile->uri) != params.uri)
+					if (definition->range.line->sourceFile->canonicalPath != sourceKey)
 						continue;
 					std::string selectionKey = makeSelectionKey(definition->range);
 					if (selectionKey.empty() || seenSelectionKeys.contains(selectionKey))
@@ -842,12 +835,15 @@ std::optional<std::string> DynLexServer::onReadDocument(const TextDocumentIdenti
 	auto document = documents.find(params.uri);
 	if (document != documents.end())
 		return document->second->content;
+	const std::string sourceKey = canonicalSourceKey(params.uri);
+	if (const TextDocument *openDocument = findOpenDocumentForSource(documents, sourceKey))
+		return openDocument->content;
 
 	ParseContext *context = findContextFor(params.uri);
 	if (!hasCompilationStage(context, ParseContext::CompilationStage::ImportedFiles))
 		return std::nullopt;
 	for (const auto &[_, sourceFile] : context->importedFiles) {
-		if (sourceFile && pathutil::toAbsoluteUri(sourceFile->uri) == params.uri)
+		if (sourceFile && sourceFile->canonicalPath == sourceKey)
 			return sourceFile->content;
 	}
 	return std::nullopt;

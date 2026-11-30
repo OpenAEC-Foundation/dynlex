@@ -2,6 +2,7 @@
 Json DynLexServer::onCallExpressions(const TextDocumentIdentifier &params) {
 	if (isConfigDocumentUri(params.uri))
 		return Json::array();
+	const std::string sourceKey = canonicalSourceKey(params.uri);
 
 	std::vector<Json> entries;
 	std::unordered_set<Expression *> visitedExpressions;
@@ -15,7 +16,7 @@ Json DynLexServer::onCallExpressions(const TextDocumentIdentifier &params) {
 		if (current->kind == Expression::Kind::PatternCall) {
 			SourceLocation start = current->range.sourceStart();
 			requireCompilerInvariant(start.sourceFile, "resolved source call has no source location");
-			if (pathutil::toAbsoluteUri(start.sourceFile->uri) == params.uri) {
+			if (start.sourceFile->canonicalPath == sourceKey) {
 				PatternDefinition *definition = current->selectedPatternDefinition;
 				requireCompilerInvariant(
 					definition && definition->range.line && definition->range.line->sourceFile,
