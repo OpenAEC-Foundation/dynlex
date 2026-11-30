@@ -1,6 +1,7 @@
 #include "parseContext.h"
 #include "compileTimeValue.h"
 #include "expression.h"
+#include "inferenceProductHooks.h"
 #include "matchProgress.h"
 #include "patternDefinition.h"
 #include "patternReference.h"
@@ -13,6 +14,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Target/TargetMachine.h"
+#include <chrono>
 #include <iostream>
 #include <iterator>
 #include <unordered_set>
@@ -41,17 +43,65 @@ void deletePatternTree(PatternTreeNode *node, std::unordered_set<PatternTreeNode
 
 ParseContext::ParseContext() = default;
 
+void ParseContext::retainInferenceDiagnostic(const Diagnostic &diagnostic) {
+	if (activeDiagnosticProduct && std::ranges::none_of(*activeDiagnosticProduct, [&](const Diagnostic &prior) {
+		return prior.sameEmission(diagnostic);
+	}))
+		activeDiagnosticProduct->push_back(diagnostic);
+	if (diagnostic.level == Diagnostic::Level::Error || !diagnostic.emission || !diagnostic.emission->publication)
+		return;
+	using Scope = std::shared_ptr<const VariableStorageScope>;
+	std::map<Scope, int, std::owner_less<Scope>> owners;
+	if (incrementalPreinferenceActive) {
+		requireCompilerInvariant(preinferenceDiagnosticRoot != nullptr, "speculative diagnostic lost its root query");
+		owners[preinferenceDiagnosticRoot] = 0;
+	}
+	if (diagnostic.emission->owner)
+		owners[diagnostic.emission->owner] = diagnostic.emission->traceBase;
+	for (const auto &[scope, base] : diagnostic.emission->retentionScopes)
+		owners.try_emplace(scope, base);
+	for (const RelatedInfo &note : diagnostic.relatedInfo)
+		if (note.inferenceOwner)
+			owners[note.inferenceOwner] = note.inferenceOwnerBase;
+	for (const auto &[owner, base] : owners) {
+		auto &records = deferredInferenceDiagnostics[owner];
+		if (std::ranges::none_of(records, [&](const Diagnostic &prior) {
+			return prior.sameEmission(diagnostic);
+		})) {
+			records.push_back(diagnostic.relativeToInference(base));
+			if (incrementalPreinferenceActive)
+				preinferredDiagnosticsDeferred++;
+		}
+	}
+}
+
 void ParseContext::printDiagnostics() {
 	for (Diagnostic d : diagnostics) {
 		std::cerr << d.toString() << "\n";
 	}
 }
 
-PatternMatch *ParseContext::match(PatternReference *reference, MatchOptions options, MatchDependencies *dependencies) {
+PatternMatch *ParseContext::match(
+	PatternReference *reference, MatchOptions options, MatchDependencies *dependencies, bool countBodyResolution
+) {
 	requireCompilerInvariant(
 		!dependencies || !options.acceptLiterals,
 		"failed match dependency tracking does not support literal-acceptance ordering"
 	);
+	if (reuseMatcherResult) {
+		if (std::optional<PatternMatch *> reused = reuseMatcherResult(reference, options, dependencies)) {
+			if (countBodyResolution)
+				bodyResolutionMatchCacheHits++;
+			return *reused;
+		}
+	}
+	if (countBodyResolution)
+		bodyResolutionMatchComputations++;
+	auto finish = [&](PatternMatch *result) {
+		if (recordMatcherResult)
+			recordMatcherResult(reference, options, result, dependencies);
+		return result;
+	};
 	MatchStorage storage;
 	std::vector<MatchProgress> queue;
 	queue.emplace_back(this, reference, options);
@@ -73,64 +123,29 @@ PatternMatch *ParseContext::match(PatternReference *reference, MatchOptions opti
 	while (queue.size()) {
 		if (options.maxSteps > 0 && steps >= options.maxSteps) {
 			recordDependencies();
-			return nullptr;
+			return finish(nullptr);
 		}
 		MatchProgress &currentProgress = queue.back();
 		if (currentProgress.parents)
 			currentProgress.parents = currentProgress.parents->canonical();
+		if (currentProgress.completionToPublish) {
+			MatchProgress publication = std::move(currentProgress);
+			queue.pop_back();
+			publication.publishCompletion(storage, queue);
+			continue;
+		}
 		auto [memoizedState, inserted] = memoizedStates.try_emplace(currentProgress.controlState(), currentProgress.parents);
 		if (!inserted) {
-			std::vector<MatchProgress> resumedProgresses;
-			MatchParentAlternatives *canonicalParents = memoizedState->second;
-			if (canonicalParents)
-				canonicalParents = canonicalParents->canonical();
-			MatchParentAlternatives *incomingParents = currentProgress.parents;
-			if (canonicalParents && incomingParents && canonicalParents != incomingParents) {
-				// Equivalent matcher states share future continuations as well as
-				// the parents and completions already discovered on either path.
-				auto previousParents = canonicalParents->values;
-				auto incomingValues = std::move(incomingParents->values);
-				auto incomingCompletions = std::move(incomingParents->completedSubmatches);
-				incomingParents->valueStates.clear();
-				incomingParents->completedSubmatchStates.clear();
-				incomingParents->redirect = canonicalParents;
-				std::vector<const MatchProgress *> addedParents;
-				for (const MatchProgress *incomingParent : incomingValues) {
-					if (!canonicalParents->addParent(incomingParent))
-						continue;
-					addedParents.push_back(incomingParent);
-				}
-				std::vector<CompletedMatchProgress> addedCompletions;
-				for (const auto &completion : incomingCompletions) {
-					if (canonicalParents->addCompletion(completion))
-						addedCompletions.push_back(completion);
-				}
-				for (auto parent = previousParents.rbegin(); parent != previousParents.rend(); parent++)
-					for (auto completion = addedCompletions.rbegin(); completion != addedCompletions.rend(); completion++)
-						resumedProgresses.push_back(MatchProgress::resumeParent(storage, **parent, *completion));
-				for (auto addedParent = addedParents.rbegin(); addedParent != addedParents.rend(); addedParent++) {
-					for (auto completion = canonicalParents->completedSubmatches.rbegin();
-						 completion != canonicalParents->completedSubmatches.rend(); completion++) {
-						resumedProgresses.push_back(MatchProgress::resumeParent(storage, **addedParent, *completion));
-					}
-				}
-			}
+			MatchProgress repeated = std::move(currentProgress);
 			queue.pop_back();
-			queue.insert(
-				queue.end(), std::make_move_iterator(resumedProgresses.begin()),
-				std::make_move_iterator(resumedProgresses.end())
-			);
+			repeated.mergeParents(storage, memoizedState->second, queue);
 			continue;
 		}
 		steps++;
 		std::vector<PatternDefinition *> visibleDefinitions = currentProgress.visibleDefinitions();
 		MatchStep matchStep = currentProgress.step(storage, visibleDefinitions);
-		if (currentProgress.isSubmatchComplete(visibleDefinitions)) {
-			requireCompilerInvariant(matchStep.hasCompletedSubmatch, "completed matcher state did not produce submatch data");
-			currentProgress.parents->addCompletion(std::move(matchStep.completedSubmatch));
-		}
 		if (currentProgress.isComplete(visibleDefinitions))
-			return new PatternMatch(currentProgress.materializeMatch(storage, visibleDefinitions));
+			return finish(new PatternMatch(currentProgress.materializeMatch(storage, visibleDefinitions)));
 		queue.pop_back();
 		queue.insert(
 			queue.end(), std::make_move_iterator(matchStep.nextMatches.begin()),
@@ -138,19 +153,104 @@ PatternMatch *ParseContext::match(PatternReference *reference, MatchOptions opti
 		);
 	}
 	recordDependencies();
-	return nullptr;
+	return finish(nullptr);
 }
 
-void ParseContext::registerShaderUniform(std::string uniformName, std::uint32_t binding, Range range) {
-	shaderUniforms.push_back({std::move(uniformName), binding, std::move(range)});
+bool ParseContext::registerShaderUniform(std::string uniformName, std::uint32_t binding, DataType type, Range range) {
+	for (const auto &resource : shaderResources) {
+		if (resource.binding == binding || resource.name == uniformName) {
+			addDiagnostic(Diagnostic(
+				*this, Diagnostic::Level::Error, "shader resource binding conflict", range, "binding", std::to_string(binding),
+				"first", resource.name, "second", uniformName
+			));
+			return false;
+		}
+	}
+	for (const ShaderUniform &previous : shaderUniforms) {
+		if (previous.name == uniformName) {
+			if (previous.binding != binding) {
+				addDiagnostic(Diagnostic(
+					*this, Diagnostic::Level::Error, "shader uniform binding inconsistent", range, "name", uniformName, "first",
+					std::to_string(previous.binding), "second", std::to_string(binding)
+				));
+				return false;
+			}
+			if (previous.type != type) {
+				addDiagnostic(
+					Diagnostic(*this, Diagnostic::Level::Error, "shader uniform type inconsistent", range, "name", uniformName)
+				);
+				return false;
+			}
+			return true;
+		}
+		if (previous.binding == binding) {
+			addDiagnostic(Diagnostic(
+				*this, Diagnostic::Level::Error, "shader uniform binding duplicate", range, "binding", std::to_string(binding),
+				"first", previous.name, "second", uniformName
+			));
+			return false;
+		}
+	}
+	shaderUniforms.push_back({std::move(uniformName), binding, std::move(type), std::move(range)});
+	return true;
 }
 
-void ParseContext::registerShaderInterpolantName(const std::string &interpolantName) {
-	if (interpolantName.empty())
-		return;
-	if (std::find(shaderInterpolantNames.begin(), shaderInterpolantNames.end(), interpolantName) ==
-		shaderInterpolantNames.end())
-		shaderInterpolantNames.push_back(interpolantName);
+bool ParseContext::registerShaderResource(ShaderResourceValue resource, Range range) {
+	for (const auto &previous : shaderResources) {
+		if (previous == resource)
+			return true;
+		if (previous.name == resource.name) {
+			addDiagnostic(
+				Diagnostic(*this, Diagnostic::Level::Error, "shader resource name inconsistent", range, "name", resource.name)
+			);
+			return false;
+		}
+		if (previous.binding == resource.binding) {
+			addDiagnostic(Diagnostic(
+				*this, Diagnostic::Level::Error, "shader resource binding conflict", range, "binding",
+				std::to_string(resource.binding), "first", previous.name, "second", resource.name
+			));
+			return false;
+		}
+	}
+	for (const auto &uniform : shaderUniforms) {
+		if (uniform.binding == resource.binding || uniform.name == resource.name) {
+			addDiagnostic(Diagnostic(
+				*this, Diagnostic::Level::Error, "shader resource binding conflict", range, "binding",
+				std::to_string(resource.binding), "first", uniform.name, "second", resource.name
+			));
+			return false;
+		}
+	}
+	shaderResources.push_back(std::move(resource));
+	return true;
+}
+
+void ParseContext::registerShaderVertexInput(std::string name, std::uint32_t location, DataType type, Range range) {
+	shaderVertexInputs.push_back({std::move(name), location, std::move(type), std::move(range)});
+}
+
+bool ParseContext::registerShaderInterpolant(ShaderInterpolant interpolant) {
+	for (const auto &previous : shaderInterpolants) {
+		if (previous.name == interpolant.name) {
+			if (previous.location == interpolant.location && previous.type == interpolant.type &&
+				previous.interpolation == interpolant.interpolation)
+				return true;
+			addDiagnostic(Diagnostic(
+				*this, Diagnostic::Level::Error, "shader interpolant inconsistent", interpolant.range, "name", interpolant.name
+			));
+			return false;
+		}
+		if (previous.location == interpolant.location) {
+			addDiagnostic(Diagnostic(
+				*this, Diagnostic::Level::Error, "shader interpolant duplicate", interpolant.range, "location",
+				std::to_string(interpolant.location), "first", previous.name, "second", interpolant.name
+			));
+			return false;
+		}
+	}
+	shaderInterpolants.push_back(std::move(interpolant));
+	return true;
 }
 
 VariableReference *ParseContext::createVariableReference(Range range, const std::string &name) {
@@ -209,6 +309,7 @@ Expression *cloneExpressionTreeImpl(
 	clone->selectedCallablePathIndex = preserveInferenceMetadata ? expression->selectedCallablePathIndex : std::nullopt;
 	clone->selectedInstantiation = preserveInferenceMetadata ? expression->selectedInstantiation : nullptr;
 	clone->subjectSetter = nullptr;
+	clone->subjectPlace = nullptr;
 	clone->compileTimeValue = preserveInferenceMetadata ? expression->compileTimeValue : CompileTimeValue{};
 	clone->arguments.reserve(expression->arguments.size());
 	for (Expression *argument : expression->arguments)
@@ -242,6 +343,15 @@ ParseContext::cloneExpressionTree(Expression *expression, ExpressionStorage &sto
 	);
 }
 
+CodeLine *ParseContext::createBorrowedSourceLine(lsp::SourceFile *sourceFile, int sourceFileLineIndex, std::string_view text) {
+	auto line = std::make_unique<CodeLine>(text, sourceFile);
+	line->sourceFileLineIndex = sourceFileLineIndex;
+	line->sourceSlices.push_back({0, static_cast<int>(text.size()), sourceFile, sourceFileLineIndex, 0});
+	CodeLine *result = line.get();
+	ownedCodeLines.push_back(std::move(line));
+	return result;
+}
+
 CodeLine *ParseContext::createCodeLine(
 	lsp::SourceFile *sourceFile, int sourceFileLineIndex, std::string text, std::vector<SourceSlice> sourceSlices
 ) {
@@ -260,6 +370,14 @@ std::shared_ptr<InstantiatedSectionBody> ParseContext::cloneSectionBody(
 ) {
 	if (!section)
 		return {};
+	if (demandBodyResolution)
+		demandBodyResolution(section);
+	auto cloneStarted = std::chrono::steady_clock::now();
+	sourceBodyClones++;
+	if (!parentBody && !section->isFlex &&
+		(section->type == SectionType::Function || section->type == SectionType::Retain ||
+		 section->type == SectionType::Release))
+		sourceFunctionBodyClones++;
 	auto body = std::make_shared<InstantiatedSectionBody>();
 	body->sourceSection = section;
 	body->storageScope = storageScope ? std::move(storageScope) : std::make_shared<VariableStorageScope>();
@@ -271,10 +389,46 @@ std::shared_ptr<InstantiatedSectionBody> ParseContext::cloneSectionBody(
 			*body->expressions, line ? line->expression : nullptr, preserveInferenceMetadata, body.get()
 		));
 	}
+	sourceBodyExpressionsCloned += body->expressions->expressions.size();
+	sourceBodyCloneMilliseconds +=
+		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cloneStarted).count();
 	body->childBodies.reserve(section->children.size());
 	for (Section *child : section->children)
 		body->childBodies.push_back(cloneSectionBody(child, preserveInferenceMetadata, body.get(), body->storageScope));
 	return body;
+}
+
+std::shared_ptr<const VariableStorageScope>
+ParseContext::storageScopeForInstantiation(Section *section, const InstantiationKey &key) {
+	auto identity = inferenceProducts ? inferenceProducts->storageIdentity(section, key) : std::nullopt;
+	auto [entry, inserted] = instantiationStorageScopes.try_emplace({section, key});
+	if (identity) {
+		auto [logical, fresh] = logicalInstantiationScopes.try_emplace(*identity);
+		if (fresh)
+			logical->second = !inserted && !frozenStorageIdentities.contains(entry->second.get())
+								  ? entry->second
+								  : std::make_shared<VariableStorageScope>();
+		entry->second = logical->second;
+		frozenStorageIdentities[entry->second.get()] = *identity;
+	} else if (inserted || (inferenceProducts && frozenStorageIdentities.contains(entry->second.get())))
+		entry->second = std::make_shared<VariableStorageScope>();
+	return entry->second;
+}
+
+void ParseContext::refineInstantiationStorageScope(
+	Section *section, const InstantiationKey &before, const InstantiationKey &after
+) {
+	auto scope = instantiationStorageScopes.extract({section, before});
+	requireCompilerInvariant(!scope.empty(), "refined instantiation has no storage scope");
+	if (auto previous = frozenStorageIdentities.find(scope.mapped().get()); previous != frozenStorageIdentities.end()) {
+		logicalInstantiationScopes.erase(previous->second);
+		frozenStorageIdentities.erase(previous);
+	}
+	if (auto identity = inferenceProducts ? inferenceProducts->storageIdentity(section, after) : std::nullopt) {
+		logicalInstantiationScopes[*identity] = scope.mapped();
+		frozenStorageIdentities[scope.mapped().get()] = *identity;
+	}
+	instantiationStorageScopes.insert_or_assign({section, after}, std::move(scope.mapped()));
 }
 
 std::shared_ptr<const VariableStorageScope> ParseContext::storageScopeForInvocation(
@@ -293,8 +447,8 @@ std::shared_ptr<const VariableStorageScope> ParseContext::storageScopeForInvocat
 ParseContext::~ParseContext() {
 	std::unordered_set<Expression *> visitedFunctions;
 	for (auto &line : ownedCodeLines) {
-		if (line && line->expression)
-			deleteExpressionTree(line->expression, visitedFunctions);
+		if (line && line->expression.materialized())
+			deleteExpressionTree(line->expression.materialized(), visitedFunctions);
 	}
 	std::unordered_set<Section *> visitedSections;
 	std::unordered_set<PatternDefinition *> visitedDefinitions;
@@ -319,8 +473,7 @@ ParseContext::~ParseContext() {
 		for (PatternReference *reference : section->patternReferences) {
 			if (!reference || !visitedReferences.insert(reference).second)
 				continue;
-			if (reference->expression)
-				deleteExpressionTree(reference->expression, visitedFunctions);
+			deleteExpressionTree(reference->expression.materialized(), visitedFunctions);
 			delete reference;
 		}
 		for (auto &[_, variable] : section->variables) {
@@ -360,4 +513,12 @@ ParseContext::~ParseContext() {
 	llvmModule = nullptr;
 	delete llvmContext;
 	llvmContext = nullptr;
+}
+
+std::vector<PatternDefinition *> ParseContext::sourceDefinitions(CodeLine *line) {
+	if (deferredHeaderDefinitions)
+		if (auto definitions = deferredHeaderDefinitions(line))
+			return *definitions;
+	PatternReference *reference = line->expression.rootReference();
+	return reference && reference->match ? reference->match->matchingDefinitions : std::vector<PatternDefinition *>{};
 }

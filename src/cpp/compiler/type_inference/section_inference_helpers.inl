@@ -57,7 +57,8 @@ static void emitPendingInferenceFailure(InferenceContext &context) {
 	}
 	requireCompilerInvariant(!context.typeFailureDetail.empty(), "type inference failed without a diagnostic");
 	context.addDiagnostic(buildTypeFailureDiagnostic(
-		context.parseContext, context.typeFailureSnapshot, context.typeFailureDetail, context.typeFailureRelatedInfo
+		context.parseContext, context.typeFailureSnapshot, context.typeFailureDetail, context.typeFailureRelatedInfo,
+		context.configuredTypeFailureDetail
 	));
 }
 
@@ -75,8 +76,7 @@ static std::optional<Expression::SectionOutcome::Kind> inferExpressionSectionOut
 	trialContext.currentVariableValues = context.currentVariableValues;
 	trialContext.currentAddressState = context.currentAddressState;
 	trialContext.currentSubject = context.currentSubject;
-	trialContext.inheritedTrialExpressionValues =
-		context.trial ? &context.trialExpressionValues : context.inheritedTrialExpressionValues;
+	trialContext.inheritedTrialContext = context.trial ? &context : context.inheritedTrialContext;
 	trialContext.trialJournal = &journal;
 	trialContext.unresolvedPatternConstraintSignal = context.unresolvedPatternConstraintSignal;
 	trialContext.detectGroupingAmbiguity = false;
@@ -84,7 +84,8 @@ static std::optional<Expression::SectionOutcome::Kind> inferExpressionSectionOut
 	std::optional<Expression::SectionOutcome::Kind> kind;
 	if (inferExpression(trialExpression, trialContext, alreadyOrdered, bindingFrameStack, false) && trialContext.typesValid)
 		kind = finalizedBranchOutcome(trialExpression);
-	rollbackTrialJournal(journal);
+	rollbackTrialJournal(trialContext, journal);
+	observeGroupingProbe(trialContext, context);
 	applyGroupingSnapshot(originalGrouping);
 	recomputeRanges(expression);
 	resetExpressionTypes(expression);
@@ -103,8 +104,7 @@ static bool inferNextLoopHeaderOutcomeInTrial(
 	trialContext.currentVariableValues = context.currentVariableValues;
 	trialContext.currentAddressState = context.currentAddressState;
 	trialContext.currentSubject = context.currentSubject;
-	trialContext.inheritedTrialExpressionValues =
-		context.trial ? &context.trialExpressionValues : context.inheritedTrialExpressionValues;
+	trialContext.inheritedTrialContext = context.trial ? &context : context.inheritedTrialContext;
 	trialContext.trialJournal = &journal;
 	trialContext.unresolvedPatternConstraintSignal = context.unresolvedPatternConstraintSignal;
 	trialContext.detectGroupingAmbiguity = false;
@@ -124,7 +124,8 @@ static bool inferNextLoopHeaderOutcomeInTrial(
 	std::optional<InferenceExecutionSnapshot> execution;
 	if (inferred && execute)
 		execution.emplace(trialContext);
-	rollbackTrialJournal(journal);
+	rollbackTrialJournal(trialContext, journal);
+	observeGroupingProbe(trialContext, context);
 	if (execution)
 		execution->restore(context);
 	return inferred;

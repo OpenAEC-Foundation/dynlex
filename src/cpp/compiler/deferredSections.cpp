@@ -14,14 +14,16 @@ bool prepareDeferredSectionBodies(ParseContext &context) {
 	std::vector<CodeLine *> candidates = context.codeLines;
 	size_t serial = 0;
 	for (CodeLine *line : candidates) {
-		if (!line->sectionOpening || !line->expression || !line->expression->patternReference)
+		if (!line->sectionOpening || !line->expression)
 			continue;
-		PatternMatch *match = line->expression->patternReference->match;
-		if (!match || match->matchingDefinitions.size() != 1)
+		auto definitions = context.sourceDefinitions(line);
+		if (definitions.size() != 1)
 			continue;
-		Section *definition = match->matchingDefinitions.front()->section;
+		Section *definition = definitions.front()->section;
 		if (!definition->dataSection || !definition->dataSection->receiverType)
 			continue;
+		if (context.demandBodyResolution)
+			context.demandBodyResolution(line->section);
 		Section *source = line->sectionOpening;
 		Section *parent = source->parent;
 		SourceLocation anchor = Range(line, line->patternText).sourceStart();
@@ -38,6 +40,7 @@ bool prepareDeferredSectionBodies(ParseContext &context) {
 		requireCompilerInvariant(position != parent->children.end(), "deferred section has no parent slot");
 		size_t slot = position - parent->children.begin();
 		auto *function = new FunctionSection(parent);
+		function->declarationProducer = parent;
 		parent->children[slot] = function;
 		parent->children.pop_back();
 		function->startLineIndex = source->startLineIndex;

@@ -1,7 +1,10 @@
+#include "inferenceFailure.h"
+
 static bool isWholeNumberLiteral(Expression *expr) {
 	if (!expr || expr->kind != Expression::Kind::Literal)
 		return false;
-	if (std::holds_alternative<std::int64_t>(expr->literalValue) ||
+	if (std::holds_alternative<std::int64_t>(expr->literalValue) || std::holds_alternative<std::uint64_t>(expr->literalValue) ||
+		std::holds_alternative<WideInteger>(expr->literalValue) ||
 		std::holds_alternative<MinimumSignedIntegerMagnitude>(expr->literalValue))
 		return true;
 	if (!std::holds_alternative<double>(expr->literalValue))
@@ -69,11 +72,6 @@ static std::string diagnosticExpressionText(Expression *expr) {
 	return (std::string)lineText;
 }
 
-struct DiagnosticExpressionSnapshot {
-	Range range;
-	std::string text;
-};
-
 static DiagnosticExpressionSnapshot captureDiagnosticExpressionSnapshot(Expression *expr) {
 	if (!expr)
 		return {};
@@ -82,7 +80,7 @@ static DiagnosticExpressionSnapshot captureDiagnosticExpressionSnapshot(Expressi
 
 static Diagnostic buildTypeFailureDiagnostic(
 	const ParseContext &parseContext, const DiagnosticExpressionSnapshot &snapshot, const std::string &detail,
-	const std::vector<RelatedInfo> &relatedInfo = {}
+	const std::vector<RelatedInfo> &relatedInfo = {}, const std::shared_ptr<const ConfiguredDiagnosticMessage> &configured = {}
 ) {
 	std::string expressionText = snapshot.text;
 	Diagnostic diagnostic;
@@ -97,14 +95,20 @@ static Diagnostic buildTypeFailureDiagnostic(
 			"expression", expressionText, "detail", detail
 		);
 	}
+	if (configured)
+		diagnostic.setConfiguredPlaceholder(parseContext, "detail", *configured);
 	diagnostic.relatedInfo = relatedInfo;
 	return diagnostic;
 }
 
-static Diagnostic buildFailureDetailDiagnostic(Range range, std::string detail, std::vector<RelatedInfo> relatedInfo = {}) {
+static Diagnostic buildFailureDetailDiagnostic(
+	Range range, std::string detail, std::vector<RelatedInfo> relatedInfo = {},
+	std::shared_ptr<const ConfiguredDiagnosticMessage> configured = {}
+) {
 	Diagnostic diagnostic;
 	diagnostic.level = Diagnostic::Level::Error;
 	diagnostic.message = std::move(detail);
+	diagnostic.configuredMessage = std::move(configured);
 	diagnostic.range = range;
 	diagnostic.relatedInfo = std::move(relatedInfo);
 	return diagnostic;
@@ -181,10 +185,17 @@ static std::string encodeTypeConstraintForCacheKey(const TypeConstraint &constra
 }
 
 static std::string encodeCompileTimeValueForCacheKey(const CompileTimeValue &value) {
+	if (const auto *resource = std::get_if<ShaderResourceValue>(&value))
+		return "shader resource:" + resource->identity();
 	if (std::holds_alternative<std::monostate>(value))
 		return "?";
 	if (const auto *integer = std::get_if<std::int64_t>(&value))
 		return "i" + std::to_string(*integer);
+	if (const auto *integer = std::get_if<std::uint64_t>(&value))
+		return "u" + std::to_string(*integer);
+	if (const auto *integer = std::get_if<WideInteger>(&value))
+		return "wide:" + std::to_string(integer->bits.getBitWidth()) + (integer->isUnsigned ? ":u:" : ":i:") +
+			   integer->toString();
 	if (std::holds_alternative<MinimumSignedIntegerMagnitude>(value))
 		return "i9223372036854775808";
 	if (const auto *number = std::get_if<double>(&value))

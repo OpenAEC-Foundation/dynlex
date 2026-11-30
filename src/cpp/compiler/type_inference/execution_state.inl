@@ -1,5 +1,6 @@
 #pragma once
 
+static void joinAddressProvenance(AddressProvenance &destination, const AddressProvenance &source);
 static AddressInferenceState mergeAddressInferenceStates(const std::vector<AddressInferenceState> &states);
 
 // Inferring an argument determines its type even when the selected replacement
@@ -11,13 +12,15 @@ struct InferenceExecutionSnapshot {
 	InferenceContext::SubjectState subject;
 	TypeRefinementState types;
 	Instantiation *instantiation;
-	std::optional<InstantiationExecutionEffects> effects;
+	// Snapshots are immutable. Keep the aggregate out of recursive traversal
+	// frames, including the common case with no owning instantiation.
+	std::shared_ptr<const InstantiationExecutionEffects> effects;
 
 	explicit InferenceExecutionSnapshot(const InferenceContext &context)
 		: values(context.currentVariableValues), addresses(context.currentAddressState), subject(context.currentSubject),
 		  types(context.typeRefinements), instantiation(context.currentInstantiation) {
 		if (instantiation)
-			effects = *instantiation;
+			effects = std::make_shared<const InstantiationExecutionEffects>(*instantiation);
 	}
 
 	void restore(InferenceContext &context) const {
@@ -77,9 +80,16 @@ static void mergeExecutionStates(
 	context.currentAddressState = mergeAddressInferenceStates(addressStates);
 	context.currentSubject = subjectStates.front();
 	for (size_t index = 1; index < subjectStates.size(); index++) {
-		if (subjectStates[index] != context.currentSubject) {
+		const auto &other = subjectStates[index];
+		auto &subject = context.currentSubject;
+		if (other.setter != subject.setter || other.ambiguous != subject.ambiguous) {
 			context.currentSubject = {.setter = nullptr, .ambiguous = true};
 			break;
+		}
+		if (subject.address && other.address && *subject.address != *other.address) {
+			auto merged = std::make_shared<AddressProvenance>(*subject.address);
+			joinAddressProvenance(*merged, *other.address);
+			subject.address = std::move(merged);
 		}
 	}
 }

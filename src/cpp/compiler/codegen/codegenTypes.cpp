@@ -5,11 +5,14 @@
 #include "compileTimeValue.h"
 #include "compiler.h"
 #include "compilerUtils.h"
+#include "debugScope.h"
+#include "debugTypeProducts.h"
 #include "intrinsicInfo.h"
 #include "patternDefinition.h"
 #include "sourceFile.h"
 #include "type.h"
 #include "variable.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -30,6 +33,16 @@ llvm::Type *getLLVMType(ParseContext &context, DataType type) {
 
 llvm::Align getLLVMABIAlignment(ParseContext &context, DataType type) {
 	return llvm::Align(type.getABIAlignment(context.llvmModule->getDataLayout(), *context.llvmContext));
+}
+
+llvm::Value *loadLLVMValue(ParseContext &context, const DataType &type, llvm::Value *address, const std::string &name) {
+	llvm::Type *valueType = getLLVMType(context, type);
+	if (auto *constantAddress = llvm::dyn_cast<llvm::Constant>(address)) {
+		if (auto *value = llvm::ConstantFoldLoadFromConstPtr(constantAddress, valueType, context.llvmModule->getDataLayout()))
+			return value;
+	}
+	auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);
+	return builder.CreateAlignedLoad(valueType, address, getLLVMABIAlignment(context, type), name);
 }
 
 unsigned getClassFieldLLVMIndex(ParseContext &context, const DataType &classType, int fieldIndex) {
@@ -174,7 +187,9 @@ llvm::DIType *getDIType(ParseContext &context, DataType type) {
 			context.diBuilder->getOrCreateArray(members)
 		);
 		context.classDebugTypes[key] = complete;
-		return context.diBuilder->replaceTemporary(llvm::TempDICompositeType(forward), complete);
+		auto *resolved = context.diBuilder->replaceTemporary(llvm::TempDICompositeType(forward), complete);
+		recordDebugTypeProduct(context, type, resolved);
+		return resolved;
 	}
 	default:
 		return nullptr;
@@ -232,8 +247,7 @@ resolveCodegenBindingLayers(ParseContext &context, Expression *expression, Bindi
 	if (bindingFrameStack.empty())
 		bindingFrameStack.pushFrame(BindingFrame{});
 	return resolveThroughBindingLayers(
-		expression, std::move(bindingFrameStack),
-		[&](Expression *expression) -> std::optional<FlexBindingExpansion> {
+		expression, std::move(bindingFrameStack), [&](Expression *expression) -> std::optional<FlexBindingExpansion> {
 		if (!expression || expression->kind != Expression::Kind::PatternCall)
 			return std::nullopt;
 		PatternDefinition *definition = finalizedPatternDefinition(context, expression);
@@ -298,7 +312,7 @@ llvm::AllocaInst *createEntryAlloca(ParseContext &context, const std::string &na
 }
 
 // Generate a unique function name for a pattern
-std::string getPatternFunctionName(Section *section) {
+std::string getPatternName(Section *section) {
 	requireCompilerInvariant(section != nullptr, "function naming requires a section");
 	std::string name;
 	if (!section->patternDefinitions.empty()) {
@@ -413,7 +427,8 @@ void allocateSectionVariables(ParseContext &context, Section *section, Instantia
 					llvm::DIType *diType = getDIType(context, varType);
 					auto *gvExpr = context.diBuilder->createExpression();
 					globalVar->addDebugInfo(context.diBuilder->createGlobalVariableExpression(
-						context.diCompileUnit, name, name, diFile, line, diType, /*IsLocalToUnit=*/true, gvExpr
+						context.diCompileUnit, name, name, diFile, line, diType, /*IsLocalToUnit=*/true, /*isDefined=*/true,
+						gvExpr
 					));
 				}
 			}
@@ -433,13 +448,25 @@ void allocateSectionVariables(ParseContext &context, Section *section, Instantia
 					auto *diVar = context.diBuilder->createAutoVariable(context.currentDebugScope, name, diFile, line, diType);
 					context.diBuilder->insertDeclare(
 						storage, diVar, context.diBuilder->createExpression(),
-						llvm::DILocation::get(*context.llvmContext, line, varDef->range.start() + 1, context.currentDebugScope),
+						llvm::DILocation::get(
+							*context.llvmContext, line, varDef->range.start() + 1, debugScopeForFile(context, diFile)
+						),
 						static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder).GetInsertBlock()
 					);
 				}
 			}
 		}
 	}
+}
+
+llvm::Value *subjectValueAddress(ParseContext &context, Expression *subject) {
+	auto position = context.subjectStorage.find(subject->subjectSetter);
+	requireCompilerInvariant(position != context.subjectStorage.end(), "subject read reached codegen before its assignment");
+	const auto &location = position->second;
+	if (!location.storedAddressType)
+		return location.storage;
+	auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);
+	return builder.CreateLoad(location.storedAddressType, location.storage, "subject.address");
 }
 
 LValueAddressResult generateLValueAddress(ParseContext &context, Expression *expr) {
@@ -473,6 +500,8 @@ LValueAddressResult generateLValueAddress(ParseContext &context, Expression *exp
 		return {};
 
 	IntrinsicKind kind = intrinsicKind(expr->intrinsicName);
+	if (kind == IntrinsicKind::Subject && expr->subjectSetter->subjectPlace)
+		return {subjectValueAddress(context, expr), LValueAddressStatus::Addressable};
 	if (kind == IntrinsicKind::Dereference) {
 		requireCompilerInvariant(expr->arguments.size() > 1, "dereference lvalue is missing its pointer argument");
 		CodegenResult pointer = generateExpressionCode(context, expr->arguments[1]);
@@ -525,13 +554,10 @@ LValueAddressResult generateLValueAddress(ParseContext &context, Expression *exp
 			return {nullptr, LValueAddressStatus::Failed};
 		requireCompilerInvariant(owner.value != nullptr, "class pointer lvalue owner produced no pointer value");
 		ownerAddress = owner.value;
-		auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);
 		DataType pointerType = ownerType;
 		while (pointerType.pointerDepth > 1) {
 			pointerType = pointerType.dereferenced();
-			ownerAddress = builder.CreateAlignedLoad(
-				getLLVMType(context, pointerType), ownerAddress, getLLVMABIAlignment(context, pointerType), "property_owner"
-			);
+			ownerAddress = loadLLVMValue(context, pointerType, ownerAddress, "property_owner");
 		}
 	} else {
 		LValueAddressResult owner = generateLValueAddress(context, ownerExpression);

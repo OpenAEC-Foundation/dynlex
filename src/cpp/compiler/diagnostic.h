@@ -3,6 +3,7 @@
 #include "sourceFile.h"
 #include "stringFunctions.h"
 #include "syntaxConfig.h"
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -10,25 +11,78 @@
 #include <vector>
 
 struct ParseContext;
+struct VariableStorageScope;
+
+struct DiagnosticPublication {
+	bool published = false;
+	std::string identity;
+};
+
+struct DiagnosticEmission {
+	std::string discriminator;
+	std::shared_ptr<DiagnosticPublication> publication;
+	std::shared_ptr<const VariableStorageScope> owner;
+	std::vector<std::pair<std::shared_ptr<const VariableStorageScope>, int>> retentionScopes;
+	int traceBase = -1;
+};
+
+struct ConfiguredDiagnosticMessage {
+	std::string key;
+	std::string variant;
+	std::vector<std::pair<std::string, std::string>> placeholders;
+	bool internal = false;
+	std::string placeholderName;
+	std::vector<ConfiguredDiagnosticMessage> nestedPlaceholders;
+};
+
+ConfiguredDiagnosticMessage configuredDiagnosticMessage(
+	const ParseContext &context, Range sourceRange, std::string_view key, std::string_view variant,
+	std::vector<std::pair<std::string, std::string>> placeholders
+);
+std::string renderConfiguredDiagnosticMessage(const ParseContext &context, const ConfiguredDiagnosticMessage &message);
 
 struct RelatedInfo {
 	std::string message;
 	Range range;
+	std::shared_ptr<const ConfiguredDiagnosticMessage> configuredMessage = {};
+	std::shared_ptr<const VariableStorageScope> inferenceOwner = {};
+	int inferenceDepth = -1;
+	int inferenceOwnerBase = -1;
 };
+
+RelatedInfo configuredRelatedInfo(
+	const ParseContext &context, Range syntaxRange, std::string_view key, std::string_view variant, Range relatedRange,
+	std::vector<std::pair<std::string, std::string>> placeholders = {}
+);
 
 struct DiagnosticFix {
 	std::string title;
 	Range range;
 	std::string replacement;
+	std::shared_ptr<const ConfiguredDiagnosticMessage> configuredTitle = {};
 };
+
+DiagnosticFix configuredDiagnosticFix(
+	const ParseContext &context, Range syntaxRange, std::string_view key, std::string_view variant, Range fixRange,
+	std::string replacement, std::vector<std::pair<std::string, std::string>> placeholders = {}
+);
 
 struct Diagnostic {
 	enum class Level { Info, Warning, Error };
 	Level level = Level::Error;
 	std::string message;
+	std::shared_ptr<const ConfiguredDiagnosticMessage> configuredMessage;
 	Range range;
 	std::vector<RelatedInfo> relatedInfo;
 	std::vector<DiagnosticFix> quickFixes;
+	std::shared_ptr<DiagnosticEmission> emission;
+	DiagnosticEmission &editEmission() {
+		if (!emission)
+			emission = std::make_shared<DiagnosticEmission>();
+		else if (emission.use_count() > 1)
+			emission = std::make_shared<DiagnosticEmission>(*emission);
+		return *emission;
+	}
 	Diagnostic() = default;
 	template <typename... Args>
 	Diagnostic(const ParseContext &context, Level level, Range range, Args &&...args)
@@ -47,12 +101,21 @@ struct Diagnostic {
 		std::vector<std::pair<std::string, std::string>> placeholders;
 		placeholders.reserve(sizeof...(Args) / 2);
 		appendPlaceholders(placeholders, std::forward<Args>(args)...);
-		const SyntaxConfig &syntax = syntaxConfigForRange(context, range);
-		message = renderConfiguredMessage(syntax, key, variant, placeholders);
+		configuredMessage = std::make_shared<const ConfiguredDiagnosticMessage>(
+			configuredDiagnosticMessage(context, range, key, variant, std::move(placeholders))
+		);
+		message = renderConfiguredDiagnosticMessage(context, *configuredMessage);
 	}
 
 	static Diagnostic configParseError(std::string_view message, Range range);
 	std::string toString() const;
+	Diagnostic relativeToInference(int base) const;
+	bool sameEmission(const Diagnostic &other) const;
+	void setConfiguredMessage(
+		const ParseContext &context, Range syntaxRange, std::string_view key, std::string_view variant,
+		std::vector<std::pair<std::string, std::string>> placeholders = {}
+	);
+	void setConfiguredPlaceholder(const ParseContext &context, std::string name, ConfiguredDiagnosticMessage replacement);
 
   private:
 	template <typename T> static std::string_view requireStringView(T &&value) {

@@ -4,10 +4,31 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      web_only:
+        description: Build and test only the browser compiler SDK
+        required: false
+        default: false
+        type: boolean
+      export_build_artifacts:
+        description: Export tested toolchains and browser compiler packages
+        required: false
+        default: false
+        type: boolean
   workflow_call:
+    inputs:
+      web_only:
+        required: false
+        default: false
+        type: boolean
+      export_build_artifacts:
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   extension-packages:
+    if: ${{ !inputs.web_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -28,6 +49,7 @@ jobs:
           sha256sum ../build/vscode-extension/*.vsix
 
   build-and-test-linux:
+    if: ${{ !inputs.web_only }}
     runs-on: ubuntu-24.04
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -40,7 +62,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: linux-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build.sh', '.github/workflows/ci.yml') }}
+          key: linux-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'metadata/LLVM_TOOLCHAIN', 'scripts/build.sh', '.github/workflows/ci.yml') }}
           restore-keys: |
             linux-ccache-${{ runner.os }}-
 
@@ -52,7 +74,9 @@ jobs:
           key: llvm-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('metadata/LLVM_TOOLCHAIN', 'scripts/llvm_toolchain.sh') }}
 
       - name: Install dependencies
-        run: ./scripts/install.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./scripts/install.sh
 
       - name: Build pinned LLVM toolchain
         run: ./scripts/build_llvm.sh native
@@ -64,14 +88,42 @@ jobs:
           path: .cache/llvm-toolchain
           key: ${{ steps.llvm.outputs.cache-primary-key }}
 
-      - name: Build and test
-        run: ./scripts/test.sh --lint=false
+      - name: Build compiler and test tools
+        id: compiler-build
+        run: ./scripts/build.sh --lint=false --test-tools
+
+      - name: Required tests
+        run: ./scripts/test.sh --run-only
+
+      - name: Compile installer smoke programs
+        run: python3 scripts/test_release_fixtures.py
+
+      - name: Incremental compiler regressions
+        if: ${{ !cancelled() && steps.compiler-build.outcome == 'success' }}
+        run: ./scripts/test.sh --compiler-regressions --run-only
 
       - name: ccache stats
         if: always()
         run: ccache -s || true
 
+      - name: Package tested native LLVM toolchain
+        if: inputs.export_build_artifacts || vars.DYNLEX_EXPORT_BUILD_ARTIFACTS == 'true'
+        run: |
+          . scripts/llvm_toolchain.sh
+          tar -C "$DYNLEX_LLVM_NATIVE_INSTALL_DIR/.." -czf "$RUNNER_TEMP/llvm-native-linux-x64.tar.gz" install
+          sha256sum "$RUNNER_TEMP/llvm-native-linux-x64.tar.gz"
+
+      - name: Export tested native LLVM toolchain
+        if: inputs.export_build_artifacts || vars.DYNLEX_EXPORT_BUILD_ARTIFACTS == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: llvm-native-linux-x64
+          path: ${{ runner.temp }}/llvm-native-linux-x64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
   build-and-test-macos:
+    if: ${{ !inputs.web_only }}
     runs-on: macos-15
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -92,7 +144,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: macos-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'scripts/build.sh', '.github/workflows/ci.yml') }}
+          key: macos-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'metadata/LLVM_TOOLCHAIN', 'scripts/build.sh', '.github/workflows/ci.yml') }}
           restore-keys: |
             macos-ccache-${{ runner.os }}-
 
@@ -106,6 +158,9 @@ jobs:
       - name: Install dependencies
         run: ./scripts/install.sh
 
+      - name: Install compiler cache for CI
+        run: brew install ccache
+
       - name: Build pinned LLVM toolchain
         run: ./scripts/build_llvm.sh native
 
@@ -116,15 +171,31 @@ jobs:
           path: .cache/llvm-toolchain
           key: ${{ steps.llvm.outputs.cache-primary-key }}
 
-      - name: Build and test
-        run: ./scripts/test.sh --lint=false
+      - name: Build compiler and test tools
+        id: compiler-build
+        run: ./scripts/build.sh --lint=false --test-tools
+
+      - name: Required tests
+        run: ./scripts/test.sh --run-only
+
+      - name: Compile installer smoke programs
+        run: python3 scripts/test_release_fixtures.py
+
+      - name: Incremental compiler regressions
+        if: ${{ !cancelled() && steps.compiler-build.outcome == 'success' }}
+        run: ./scripts/test.sh --compiler-regressions --run-only
 
       - name: ccache stats
         if: always()
         run: ccache -s || true
 
   build-and-test-windows:
-    runs-on: windows-latest
+    if: ${{ !inputs.web_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -160,8 +231,29 @@ jobs:
             .cache/vcpkg-installed
           key: ${{ steps.llvm.outputs.cache-primary-key }}
 
-      - name: Build and test
-        run: ./scripts/test.sh --lint=false
+      - name: Build release compiler and test tools
+        id: compiler-build
+        run: ./scripts/build.sh --release --lint=false --test-tools
+        shell: bash
+
+      - name: Validate editor document reads
+        run: |
+          python3 -B scripts/test_lsp_file_identity.py
+          python3 -B scripts/test_lsp_source_reads.py
+          python3 -B scripts/test_lsp_incremental_config.py
+        shell: bash
+
+      - name: Required tests
+        run: ./scripts/test.sh --run-only
+        shell: bash
+
+      - name: Compile installer smoke programs
+        run: python3 scripts/test_release_fixtures.py
+        shell: bash
+
+      - name: Incremental compiler regressions
+        if: ${{ !cancelled() && steps.compiler-build.outcome == 'success' }}
+        run: ./scripts/test.sh --compiler-regressions --run-only
         shell: bash
 
   web-build-smoke:
@@ -180,7 +272,9 @@ jobs:
           version: 6.0.3
 
       - name: Install dependencies
-        run: ./scripts/install.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./scripts/install.sh
 
       - name: Restore pinned LLVM toolchain
         id: llvm
@@ -202,7 +296,29 @@ jobs:
       - name: Build web compiler and run smoke test
         run: ./scripts/test_web_smoke.sh
 
+      - name: Package tested browser build artifacts
+        if: inputs.export_build_artifacts || vars.DYNLEX_EXPORT_BUILD_ARTIFACTS == 'true'
+        run: |
+          . scripts/llvm_toolchain.sh
+          tar -C "$DYNLEX_LLVM_WEB_INSTALL_DIR/.." -czf "$RUNNER_TEMP/llvm-web.tar.gz" install
+          tar -C src/web/ide/public/compiler -czf "$RUNNER_TEMP/dynlex-web-compiler.tar.gz" dynlex_web.js dynlex_web.wasm dynlex_wgsl_translator.wasm
+          python3 scripts/package_web_compiler.py --output "$RUNNER_TEMP/dynlex-web-sdk.zip"
+          sha256sum "$RUNNER_TEMP/llvm-web.tar.gz" "$RUNNER_TEMP/dynlex-web-compiler.tar.gz" "$RUNNER_TEMP/dynlex-web-sdk.zip"
+
+      - name: Export tested browser build artifacts
+        if: inputs.export_build_artifacts || vars.DYNLEX_EXPORT_BUILD_ARTIFACTS == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-build-artifacts
+          path: |
+            ${{ runner.temp }}/llvm-web.tar.gz
+            ${{ runner.temp }}/dynlex-web-compiler.tar.gz
+            ${{ runner.temp }}/dynlex-web-sdk.zip
+          retention-days: 7
+          if-no-files-found: error
+
   launchpad-source-package:
+    if: ${{ !inputs.web_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -216,7 +332,9 @@ jobs:
           key: llvm-source-${{ hashFiles('metadata/LLVM_TOOLCHAIN', 'scripts/llvm_toolchain.sh') }}
 
       - name: Install Launchpad packaging dependencies
-        run: ./packaging/launchpad/scripts/install-build-deps.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./packaging/launchpad/scripts/install-build-deps.sh
 
       - name: Build unsigned Launchpad source package
         run: ./packaging/launchpad/scripts/build-source-package.sh --series noble --version "$(cat metadata/VERSION)+ci${{ github.run_number }}.g${GITHUB_SHA::7}"

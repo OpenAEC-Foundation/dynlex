@@ -13,6 +13,7 @@
 #include "stringHierarchy.h"
 #include "syntaxConfig.h"
 #include "variable.h"
+#include "variableBindings.h"
 #include <cctype>
 #include <iostream>
 #include <regex>
@@ -68,32 +69,6 @@ Expression *InstantiatedSectionBody::findCloneOf(const Expression *templateExpre
 	return nullptr;
 }
 
-std::optional<CompileTimeValue>
-InstantiatedSectionBody::compileTimeValueForReference(const VariableReference *reference) const {
-	if (!reference)
-		return std::nullopt;
-	for (Expression *root : lineExpressions) {
-		std::optional<CompileTimeValue> result;
-		visitExpressionTree(root, [&](Expression *expression) {
-			if (expression->kind != Expression::Kind::Variable || expression->variable != reference ||
-				std::holds_alternative<std::monostate>(expression->compileTimeValue))
-				return false;
-			result = expression->compileTimeValue;
-			return true;
-		});
-		if (result)
-			return result;
-	}
-	for (const auto &child : childBodies) {
-		if (!child)
-			continue;
-		std::optional<CompileTimeValue> result = child->compileTimeValueForReference(reference);
-		if (result)
-			return result;
-	}
-	return std::nullopt;
-}
-
 void Section::collectPatternReferencesAndSections(
 	std::list<PatternReference *> &bodyReferences, std::list<PatternReference *> &globalReferences,
 	std::list<Section *> &sections, bool insideDefinition
@@ -109,6 +84,8 @@ void Section::collectPatternReferencesAndSections(
 }
 
 bool Section::processLine(ParseContext &context, CodeLine *line) {
+	if (context.deferParsedLine && context.deferParsedLine(this, line, SectionType::Function))
+		return true;
 	line->expression = detectPatterns(context, Range(line, line->patternText), SectionType::Function);
 	return line->expression != nullptr;
 }
@@ -205,168 +182,31 @@ Section *Section::createSection(ParseContext &context, CodeLine *line) {
 		// custom section
 		newSection = new Section(SectionType::Custom, this);
 		// detectPatterns already adds the pattern reference via detectPatternsRecursively
-		line->expression = detectPatterns(context, Range(line, line->patternText), SectionType::Section);
+		if (!context.deferParsedLine || !context.deferParsedLine(this, line, SectionType::Section))
+			line->expression = detectPatterns(context, Range(line, line->patternText), SectionType::Section);
 	}
 	return newSection;
 }
 
 bool Section::finalize(ParseContext & /*context*/) { return true; }
 
-StringHierarchy *parseBracketHierarchy(ParseContext &context, Range range) {
-	std::stack<StringHierarchy *> nodeStack;
-	StringHierarchy *base = new StringHierarchy(0, 0);
-	nodeStack.push(base);
-
-	for (size_t index = 0; index < range.subString.size(); index++) {
-		char character = range.subString[index];
-		if (character == argumentChar)
-			crashCompilerBug("internal argument placeholder reached bracket parsing");
-
-		auto push = [&nodeStack, index, character] {
-			StringHierarchy *newChild = new StringHierarchy(character, index + 1);
-			nodeStack.top()->children.push_back(newChild);
-			nodeStack.push(newChild);
-		};
-		auto tryPop = [&nodeStack, &context, &range, base, index, character](char requiredCharacter) {
-			if (nodeStack.top()->character == requiredCharacter) {
-				nodeStack.top()->end = index;
-				nodeStack.pop();
-				return true;
-			} else {
-				delete base;
-				context.diagnostics.push_back(Diagnostic(
-					context, Diagnostic::Level::Error, "unmatched closing character",
-					Range(range.line, range.subString.substr(index, 1)), "character", std::string(1, character)
-				));
-				return false;
-			}
-		};
-
-		switch (character) {
-		case '(': {
-			push();
-			break;
-		}
-		case '[': {
-			push();
-			break;
-		}
-		case '{': {
-			push();
-			break;
-		}
-		case ')': {
-			if (nodeStack.top()->character == ',') {
-				nodeStack.top()->end = index;
-				nodeStack.pop();
-			}
-			if (!tryPop('('))
-				return nullptr;
-			break;
-		}
-		case ']': {
-			if (nodeStack.top()->character == ',') {
-				nodeStack.top()->end = index;
-				nodeStack.pop();
-			}
-			if (!tryPop('['))
-				return nullptr;
-			break;
-		}
-		case '}': {
-			if (!tryPop('{'))
-				return nullptr;
-			break;
-		}
-		case '"': {
-			push();
-			auto stringIt = range.subString.begin() + index;
-			while (true) {
-				stringIt = std::find(stringIt + 1, range.subString.end(), '\"');
-				if (stringIt == range.subString.end()) {
-					context.diagnostics.push_back(Diagnostic(
-						context, Diagnostic::Level::Error, "unmatched string character",
-						Range(range.line, range.subString.substr(index, 1))
-					));
-					delete base;
-					return nullptr;
-				}
-				if (!isEscapedCharacter(range.subString, stringIt - range.subString.begin())) {
-					index = stringIt - range.subString.begin();
-					break;
-				}
-			};
-			nodeStack.top()->end = index;
-			nodeStack.pop();
-			break;
-		}
-		case '\\': {
-			if (nodeStack.top()->character == '"')
-				// skip the next character
-				index++;
-			break;
-		}
-		case ',': {
-			// Commas separate arguments only in @intrinsic argument lists and
-			// array literals. In grouping parentheses they stay ordinary text,
-			// so patterns containing a literal comma (like the select pattern
-			// "$ if $, else $") still match inside them.
-			auto isIntrinsicArgumentParen = [&range](const StringHierarchy *parenNode) {
-				constexpr std::string_view intrinsicKeyword = "@intrinsic"sv;
-				if (parenNode->start < 1)
-					return false;
-				size_t parenPos = static_cast<size_t>(parenNode->start) - 1;
-				return parenPos >= intrinsicKeyword.length() &&
-					   range.subString.substr(parenPos - intrinsicKeyword.length(), intrinsicKeyword.length()) ==
-						   intrinsicKeyword;
-			};
-			if (nodeStack.top()->character == '[' ||
-				(nodeStack.top()->character == '(' && isIntrinsicArgumentParen(nodeStack.top()))) {
-				// add the child, don't push
-				StringHierarchy *newChild = new StringHierarchy(character, nodeStack.top()->start);
-				// move all other children to this new child
-				newChild->children = nodeStack.top()->children;
-				newChild->end = index;
-				nodeStack.top()->children = {newChild};
-				// add another ',' child and push
-				push();
-			} else if (nodeStack.top()->character == ',') {
-				nodeStack.top()->end = index;
-				nodeStack.pop();
-				push();
-			} else {
-				// Grouping-paren or top-level comma — treat as regular text
-			}
-			break;
-		}
-		default:
-			break;
-		}
-	}
-	if (nodeStack.size() > 1) {
-		while (nodeStack.size() > 1) {
-			context.diagnostics.push_back(Diagnostic(
-				context, Diagnostic::Level::Error, "unmatched closing character",
-				range.subRange(nodeStack.top()->start, nodeStack.top()->start + 1), "character",
-				std::string(1, nodeStack.top()->character)
-			));
-			nodeStack.pop();
-		}
-		delete base;
-		return nullptr;
-	}
-
-	base->end = range.end();
-	return base;
-}
+#include "parseBracketHierarchy.inl"
 
 Expression *
 Section::detectPatterns(ParseContext &context, Range range, SectionType patternType, bool registerPatternReferences) {
+	bool cacheable = registerPatternReferences ? context.compilationStage == ParseContext::CompilationStage::ImportedFiles
+											   : context.compilationStage == ParseContext::CompilationStage::Validated;
+	if (cacheable && context.reuseParsedExpression)
+		if (Expression *cached = context.reuseParsedExpression(this, range, patternType, registerPatternReferences))
+			return cached;
+	size_t diagnosticsBefore = context.diagnostics.size();
 	StringHierarchy *hierarchy = parseBracketHierarchy(context, range);
 	if (!hierarchy)
 		return nullptr;
 	Expression *expr = detectPatternsRecursively(context, range, hierarchy, patternType, registerPatternReferences);
 	delete hierarchy;
+	if (cacheable && expr && context.diagnostics.size() == diagnosticsBefore && context.recordParsedExpression)
+		context.recordParsedExpression(range, patternType, registerPatternReferences, expr);
 	return expr;
 }
 
@@ -659,8 +499,8 @@ Expression *Section::detectPatternsRecursively(
 				relativeRange.subRange(reference->pattern.getLinePos(pos), reference->pattern.getLinePos(endPos));
 			std::string_view diagnosticKey;
 			switch (parsed.error) {
-			case NumericLiteralParseError::UnsignedIntegerOutOfRange:
-				diagnosticKey = "unsigned integer literal out of range";
+			case NumericLiteralParseError::IntegerOutOfRange:
+				diagnosticKey = "integer literal out of range";
 				break;
 			case NumericLiteralParseError::FloatingPointOutOfRange:
 				diagnosticKey = "floating point literal out of range";
@@ -769,7 +609,7 @@ void Section::addVariableReference(ParseContext &context, VariableReference *ref
 	if (explicitDeclaration != explicitVariableDeclarations.end() &&
 		std::pair(explicitDeclaration->second.line->mergedLineIndex, explicitDeclaration->second.start()) <=
 			std::pair(reference->range.line->mergedLineIndex, reference->range.start())) {
-		context.unresolvedVariableReferences[reference->name].push_back(reference);
+		registerUnresolvedVariableReference(context, *reference);
 		return;
 	}
 	searchParentPatterns(context, reference);
@@ -924,7 +764,7 @@ void Section::searchParentPatterns(ParseContext &context, VariableReference *ref
 		parent->searchParentPatterns(context, reference);
 		return;
 	}
-	context.unresolvedVariableReferences[reference->name].push_back(reference);
+	registerUnresolvedVariableReference(context, *reference);
 }
 
 void Section::addPatternReference(PatternReference *reference) {

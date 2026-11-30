@@ -1,4 +1,6 @@
+#include "patternResolutionDataNames.inl"
 #include "patternResolutionVariableDeclarations.inl"
+#include "variableBindings.h"
 
 static void removeVariableReferencesFromMatch(
 	ParseContext &context, PatternReference *reference, PatternMatch &match, std::vector<Section *> &affectedSections,
@@ -17,14 +19,7 @@ static void removeVariableReferencesFromMatch(
 				refSection->variableReferences.erase(it);
 		}
 
-		// Remove from unresolvedVariableReferences
-		auto uit = context.unresolvedVariableReferences.find(name);
-		if (uit != context.unresolvedVariableReferences.end()) {
-			auto &vec = uit->second;
-			vec.erase(std::remove(vec.begin(), vec.end(), varMatch.variableReference), vec.end());
-			if (vec.empty())
-				context.unresolvedVariableReferences.erase(uit);
-		}
+		removeUnresolvedVariableReference(context, *varMatch.variableReference);
 
 		// Undo searchParentPatterns effects when requested. Stale invalidation may call
 		// this with revertImplicitPromotions=false to avoid transient promotion thrash
@@ -94,14 +89,20 @@ static std::vector<Section *> unresolveReference(
 	// Clear match and mark unresolved
 	delete reference->match;
 	reference->match = nullptr;
+	reference->incrementalMatcherKey.clear();
 	reference->resolved = false;
 	reference->range().section()->incrementUnresolved();
-	traceResolution("unresolve " + referenceTraceId(reference));
+	TRACE_RESOLUTION("unresolve " + referenceTraceId(reference));
 
 	return affectedSections;
 }
 
-static bool cleanupStaleImplicitPromotionsInSection(ParseContext &context, Section *section) {
+static bool cleanupStaleImplicitPromotionsInSection(
+	ParseContext &context, Section *section,
+	const std::function<bool(const std::string &)> &acceptName = [](const std::string &) {
+		return true;
+	}
+) {
 	bool changed = false;
 	std::vector<std::pair<std::string, VariableReference *>> ownedDefinitions;
 	ownedDefinitions.reserve(section->variableDefinitions.size());
@@ -109,6 +110,8 @@ static bool cleanupStaleImplicitPromotionsInSection(ParseContext &context, Secti
 		ownedDefinitions.emplace_back(name, definitionReference);
 
 	for (const auto &[name, definitionReference] : ownedDefinitions) {
+		if (!acceptName(name))
+			continue;
 		if (sectionSubtreeHasBoundReferenceToDefinition(section, name, definitionReference))
 			continue;
 
@@ -150,35 +153,41 @@ static bool patternMatchUsesDefinition(const PatternMatch &match, const PatternD
 	});
 }
 
-using FailedMatchDependencies = std::unordered_map<PatternReference *, MatchDependencies>;
-
-static SectionType definitionPatternTreeType(const Section *section) {
-	requireCompilerInvariant(section != nullptr, "pattern definition has no owning section");
-	if (section->isConversion)
-		return SectionType::Conversion;
-	if (section->type == SectionType::Class)
-		return SectionType::Function;
-	return section->type;
-}
-
-static bool prepareConversionPattern(ParseContext &context, PatternDefinition &definition) {
-	Section *section = definition.section;
-	if (!section || !section->isConversion)
-		return true;
-	if (definition.patternElements.size() == 1) {
-		DefinitionPatternElement &element = definition.patternElements.front();
-		if (element.type == PatternElement::Type::VariableLike && !element.isExplicitLiteral) {
-			element.type = PatternElement::Type::Variable;
-			return true;
+// A literal word in a newly indexed definition must be present in the
+// reference's matcher input (or in the spelling of a numeric argument). If
+// every canonical path requires a missing word, adding this definition cannot
+// change the reference's existing match.
+bool definitionCouldMatchReference(const PatternDefinition &definition, const PatternReference &reference) {
+	for (const auto &path : definition.indexedPaths) {
+		bool pathPossible = true;
+		for (const PatternElement &required : path) {
+			if (required.type != PatternElement::Type::VariableLike)
+				continue;
+			bool present = std::ranges::any_of(reference.patternElements, [&](const PatternElement &source) {
+				return source.text == required.text;
+			});
+			if (!present && reference.expression) {
+				for (size_t index = 0; index < reference.expression.argumentCount(); index++) {
+					if (numericPatternArgumentSpelling(&reference, index) == required.text) {
+						present = true;
+						break;
+					}
+				}
+			}
+			if (!present) {
+				pathPossible = false;
+				break;
+			}
 		}
-		if (element.type == PatternElement::Type::Variable)
+		if (pathPossible)
 			return true;
 	}
-	context.diagnostics.push_back(
-		Diagnostic(context, Diagnostic::Level::Error, "conversion requires one parameter", definition.range)
-	);
 	return false;
 }
+
+using FailedMatchDependencies = std::unordered_map<PatternReference *, MatchDependencies>;
+
+#include "patternResolutionDefinitionPreparation.inl"
 
 static bool matchDependenciesChanged(const MatchDependencies &dependencies) {
 	return std::ranges::any_of(dependencies, [](const MatchDependency &dependency) {
@@ -196,14 +205,22 @@ static bool matchDependenciesChanged(const MatchDependencies &dependencies) {
 	});
 }
 
+#include "patternResolutionFailedWorklist.inl"
+
 static bool isArgumentExpressionReference(const PatternReference *reference) {
 	requireCompilerInvariant(
 		reference && reference->expression && reference->range().line,
 		"pattern reference argument classification requires a source expression"
 	);
-	return reference->range().line->expression != reference->expression ||
+	return (reference->expression.deferred()
+				? !reference->expression.isRoot()
+				: reference->range().line->expression.materialized() != reference->expression.get()) ||
 		   reference->range().section()->isValueExpressionContext();
 }
+
+#include "patternResolutionDeferredBodies.inl"
+
+#include "patternResolutionSkippedBodies.inl"
 
 // Resolve a list of pattern references against the tree. Returns true if all resolved.
 static bool resolveReferences(
@@ -212,9 +229,12 @@ static bool resolveReferences(
 	std::unordered_map<PatternDefinition *, std::vector<PatternReference *>> *defToRefs = nullptr, const char *phase = "body",
 	PatternReference **activeReference = nullptr, PatternMatch **activeMatch = nullptr,
 	bool *activeReferenceNeedsRematch = nullptr, bool *deferredActiveRematch = nullptr,
-	std::vector<Section *> *pendingPromotionCleanupSections = nullptr
+	std::vector<Section *> *pendingPromotionCleanupSections = nullptr, FailedReferenceWorklist *failedWorklist = nullptr
 ) {
-	return std::erase_if(references, [&](PatternReference *reference) {
+	bool resolvedAny = false;
+	std::erase_if(references, [&](PatternReference *reference) {
+		if (decrementCounts)
+			context.bodyResolutionReferenceVisits++;
 		if (const std::string *explicitVariableName = findVisibleExplicitWholeVariableName(reference)) {
 			failedMatchDependencies.erase(reference);
 			if (decrementCounts)
@@ -227,10 +247,13 @@ static bool resolveReferences(
 			);
 			reference->patternElements = {PatternElement(PatternElement::Type::Variable, *explicitVariableName, 0)};
 			reference->resolve();
+			reference->variableResolutionOffsets =
+				std::pair{variableRange.start() - reference->range().start(), variableRange.end() - reference->range().start()};
 			reference->range().section()->addVariableReference(
 				context, context.createVariableReference(variableRange, *explicitVariableName)
 			);
-			traceResolution(std::string(phase) + " resolved-as-explicit-variable " + referenceTraceId(reference));
+			TRACE_RESOLUTION(std::string(phase) + " resolved-as-explicit-variable " + referenceTraceId(reference));
+			resolvedAny = true;
 			return reference->resolved;
 		}
 		PatternMatch *match = nullptr;
@@ -240,7 +263,7 @@ static bool resolveReferences(
 		if (shouldRetry) {
 			if (failedMatch != failedMatchDependencies.end())
 				failedMatchDependencies.erase(failedMatch);
-			match = context.match(reference, {}, &dependencies);
+			match = context.match(reference, {}, &dependencies, decrementCounts);
 		}
 		if (match) {
 			if (activeReference)
@@ -263,30 +286,33 @@ static bool resolveReferences(
 						context, Diagnostic::Level::Warning, "ambiguous single word reference", reference->range(), "token",
 						token, "suggestion", suggestionMessage
 					);
-					for (const Range &candidateRange : collectEnclosingParameterCandidateRanges(reference, token))
-						diag.relatedInfo.push_back(
-							{renderConfiguredMessage(syntax, "ambiguous single word reference", "related parameter"),
-							 candidateRange}
+					if (suggestion.spelling.empty())
+						diag.setConfiguredPlaceholder(
+							context, "suggestion",
+							configuredDiagnosticMessage(
+								context, reference->range(), "ambiguous single word reference", "suggestion fallback", {}
+							)
 						);
+					for (const Range &candidateRange : collectEnclosingParameterCandidateRanges(reference, token))
+						diag.relatedInfo.push_back(configuredRelatedInfo(
+							context, reference->range(), "ambiguous single word reference", "related parameter", candidateRange
+						));
 					Range functionRange = firstMatchedDefinitionRange(match);
 					if (functionRange.line)
-						diag.relatedInfo.push_back(
-							{renderConfiguredMessage(syntax, "ambiguous single word reference", "related matched pattern"),
-							 functionRange}
-						);
+						diag.relatedInfo.push_back(configuredRelatedInfo(
+							context, reference->range(), "ambiguous single word reference", "related matched pattern",
+							functionRange
+						));
 					if (suggestion.definition && suggestion.definition->range.line)
-						diag.relatedInfo.push_back(
-							{renderConfiguredMessage(syntax, "ambiguous single word reference", "related suggestion"),
-							 suggestion.definition->range}
-						);
+						diag.relatedInfo.push_back(configuredRelatedInfo(
+							context, reference->range(), "ambiguous single word reference", "related suggestion",
+							suggestion.definition->range
+						));
 					if (suggestion.isMultiWord && !suggestion.spelling.empty()) {
-						diag.quickFixes.push_back({
-							renderConfiguredMessage(
-								syntax, "ambiguous single word reference", "quick fix", {{"spelling", suggestion.spelling}}
-							),
-							reference->range(),
-							suggestion.spelling,
-						});
+						diag.quickFixes.push_back(configuredDiagnosticFix(
+							context, reference->range(), "ambiguous single word reference", "quick fix", reference->range(),
+							suggestion.spelling, {{"spelling", suggestion.spelling}}
+						));
 					}
 					// Intentionally no per-reference dedupe tracking here.
 					context.diagnostics.push_back(std::move(diag));
@@ -300,7 +326,8 @@ static bool resolveReferences(
 				decrementVariableLikeCounts(reference);
 			if (defToRefs)
 				trackMatchDefinitions(*match, reference, *defToRefs);
-			traceResolution(std::string(phase) + " resolved " + referenceTraceId(reference));
+			TRACE_RESOLUTION(std::string(phase) + " resolved " + referenceTraceId(reference));
+			resolvedAny = true;
 			if (activeReferenceNeedsRematch && *activeReferenceNeedsRematch) {
 				requireCompilerInvariant(
 					defToRefs && deferredActiveRematch && pendingPromotionCleanupSections,
@@ -325,36 +352,55 @@ static bool resolveReferences(
 				   reference->patternElements[0].type == PatternElement::Type::VariableLike) {
 			const std::string &varName = reference->patternElements[0].text;
 			if ((!isArgumentExpressionReference(reference) && !isDataSectionBodyReference(*reference)) ||
-				(!allowUnmatchedVariables && !findEnclosingParameterCandidate(reference, varName)))
+				(!allowUnmatchedVariables && !findEnclosingParameterCandidate(reference, varName))) {
+				if (shouldRetry)
+					failedMatchDependencies.emplace(reference, std::move(dependencies));
+				if (failedWorklist) {
+					failedWorklist->park(reference);
+					return true;
+				}
 				return false;
+			}
 			failedMatchDependencies.erase(reference);
 			// An unmatched word can only be a variable when another expression consumes it as an argument.
 			reference->patternElements[0].type = PatternElement::Type::Variable;
 			reference->resolve();
+			reference->variableResolutionOffsets = std::pair{0, static_cast<int>(reference->range().subString.size())};
 			reference->range().section()->addVariableReference(
 				context, context.createVariableReference(reference->range(), reference->patternElements[0].text)
 			);
 			if (decrementCounts)
 				decrementVariableLikeCounts(reference);
-			traceResolution(std::string(phase) + " resolved-as-variable " + referenceTraceId(reference));
+			TRACE_RESOLUTION(std::string(phase) + " resolved-as-variable " + referenceTraceId(reference));
+			resolvedAny = true;
 		} else if (shouldRetry) {
 			failedMatchDependencies.emplace(reference, std::move(dependencies));
 		}
+		if (failedWorklist && !reference->resolved) {
+			failedWorklist->park(reference);
+			return true;
+		}
 		return reference->resolved;
-	}) > 0;
+	});
+	return resolvedAny;
 }
 
 #include "patternPrecedenceMatching.inl"
+#include "patternResolutionCachedBodies.inl"
+#include "patternResolutionClassificationInvalidation.inl"
 
 // step 3: loop over code, resolve patterns and build up a pattern tree until all patterns are resolved
 bool resolvePatterns(ParseContext &context) {
+	auto setupStart = ResolutionClock::now();
 	prepareDataSectionDefinitions(context);
 	generateClassPropertyPatterns(context);
+	if (context.prepareSourceOutlines)
+		context.prepareSourceOutlines();
 	std::list<PatternReference *> bodyReferences;
 	std::list<PatternReference *> globalReferences;
 	std::list<Section *> unResolvedSections;
 	context.mainSection->collectPatternReferencesAndSections(bodyReferences, globalReferences, unResolvedSections);
-	traceResolution(
+	TRACE_RESOLUTION(
 		"start sections=" + std::to_string(unResolvedSections.size()) + " body_refs=" + std::to_string(bodyReferences.size()) +
 		" global_refs=" + std::to_string(globalReferences.size())
 	);
@@ -366,12 +412,16 @@ bool resolvePatterns(ParseContext &context) {
 				continue;
 			}
 			std::vector<DefinitionPatternElement> parsedElements;
-			if (!parsePatternElements(
-					context, unresolvedDefinition->range, unresolvedDefinition->range.subString, parsedElements
-				)) {
+			bool reused =
+				context.reuseParsedDefinition && context.reuseParsedDefinition(unresolvedDefinition->range, parsedElements);
+			if (!reused && !parsePatternElements(
+							   context, unresolvedDefinition->range, unresolvedDefinition->range.subString, parsedElements
+						   )) {
 				hadPatternParseError = true;
 				continue;
 			}
+			if (!reused && context.recordParsedDefinition)
+				context.recordParsedDefinition(unresolvedDefinition->range, parsedElements);
 			unresolvedDefinition->patternElements = std::move(parsedElements);
 			if (!prepareConversionPattern(context, *unresolvedDefinition)) {
 				hadPatternParseError = true;
@@ -382,14 +432,8 @@ bool resolvePatterns(ParseContext &context) {
 	}
 	if (hadPatternParseError)
 		return false;
-	for (VariableReference *reference : context.pendingExplicitVariableReferences) {
-		requireCompilerInvariant(reference && reference->range.section(), "explicit variable reference has no source section");
-		Section *section = reference->range.section();
-		section->addVariableReference(context, reference);
-		if (!reference->declaredTypeConstraintName.empty() && !reference->definition)
-			section->registerExplicitVariableName(reference->name, reference->range);
-	}
-	context.pendingExplicitVariableReferences.clear();
+	context.sourceReferencesReady = true;
+	context.publishSourceVariableReferences();
 	for (Section *section : unResolvedSections) {
 		if (section->type == SectionType::Class)
 			populateClassPatternNames(section);
@@ -398,18 +442,50 @@ bool resolvePatterns(ParseContext &context) {
 		ref->patternElements = getPatternElements(ref->pattern.text);
 	for (PatternReference *ref : globalReferences)
 		ref->patternElements = getPatternElements(ref->pattern.text);
+	DataDeclarationNameIndex declarationNames;
+	declarationNames.add(globalReferences);
+	declarationNames.add(bodyReferences);
 
 	// Compute initial VL counts before resolution
-	computeVariableLikeCounts(unResolvedSections);
+	computeVariableLikeCounts(context, unResolvedSections, true);
+	bodyReferences.clear();
+	globalReferences.clear();
+	unResolvedSections.clear();
+	context.mainSection->collectPatternReferencesAndSections(bodyReferences, globalReferences, unResolvedSections);
+	std::vector<PatternReference *> definitionReferences(bodyReferences.begin(), bodyReferences.end());
+	SkippedCachedBodies skippedCachedBodies;
+	skipCachedBodyReferences(context, bodyReferences, skippedCachedBodies, definitionReferences);
+	std::list<PatternReference *> deferredBodyReferences;
+	for (auto reference = bodyReferences.begin(); reference != bodyReferences.end();) {
+		if (!bodyReferenceCanWaitForDefinitions(*reference)) {
+			++reference;
+			continue;
+		}
+		auto delayed = reference++;
+		TRACE_RESOLUTION("defer " + referenceTraceId(*delayed));
+		deferredBodyReferences.splice(deferredBodyReferences.end(), bodyReferences, delayed);
+	}
 
 	// add the roots
-	std::generate(std::begin(context.patternTrees), std::end(context.patternTrees), []() {
-		return new PatternTreeNode(PatternElement::Type::Other, "");
+	std::generate(std::begin(context.patternTrees), std::end(context.patternTrees), [&]() {
+		auto *root = new PatternTreeNode(PatternElement::Type::Other, "");
+		if (context.reuseMatcherResult)
+			root->mutationState = std::make_unique<PatternTreeMutationState>();
+		return root;
 	});
 
 	// Phase 1: resolve body references and definitions
 	std::unordered_map<PatternDefinition *, std::vector<PatternReference *>> definitionToReferences;
+	context.restoredBodyReference = [&](PatternReference *reference) {
+		if (reference->match)
+			trackMatchDefinitions(*reference->match, reference, definitionToReferences);
+	};
+	struct RestoredBodyTrackingScope {
+		ParseContext &context;
+		~RestoredBodyTrackingScope() { context.restoredBodyReference = {}; }
+	} restoredBodyTrackingScope{context};
 	FailedMatchDependencies failedBodyMatchDependencies;
+	FailedReferenceWorklist failedBodyWorklist(failedBodyMatchDependencies);
 	bool staleInvalidationOccurred = false;
 	std::vector<Section *> pendingPromotionCleanupSections;
 	std::vector<PatternReference *> referencesToRequeue;
@@ -452,7 +528,9 @@ bool resolvePatterns(ParseContext &context) {
 	// Helper: after adding a definition to the tree, find less-specific definitions
 	// and unresolve any references that matched them so they can re-match the more specific one.
 	auto invalidateStaleMatches = [&](PatternDefinition *definition, SectionType treeType) {
-		auto lessSpecific = context.patternTrees[(size_t)treeType]->findLessSpecificDefinitions(definition->patternElements);
+		if (definitionToReferences.empty() && !activeResolvingReference)
+			return;
+		auto lessSpecific = context.patternTrees[(size_t)treeType]->findLessSpecificDefinitions(*definition);
 		for (PatternTreeNode *endNode : definition->endNodes) {
 			for (PatternDefinition *candidate : endNode->matchingDefinitions) {
 				if (candidate != definition &&
@@ -461,7 +539,7 @@ bool resolvePatterns(ParseContext &context) {
 			}
 		}
 		std::sort(lessSpecific.begin(), lessSpecific.end(), patternDefinitionComesBefore);
-		traceResolution(
+		TRACE_RESOLUTION(
 			"invalidate base=" + definitionTraceId(definition) + " candidates=" + std::to_string(lessSpecific.size())
 		);
 		for (PatternDefinition *lessDef : lessSpecific) {
@@ -470,7 +548,8 @@ bool resolvePatterns(ParseContext &context) {
 				const lsp::SourceFile *sourceFile =
 					activeResolvingReference->range().line ? activeResolvingReference->range().line->sourceFile : nullptr;
 				requireCompilerInvariant(sourceFile != nullptr, "active stale match invalidation requires a source file");
-				if (isPatternDefinitionVisibleFromSource(*definition, *sourceFile))
+				if (isPatternDefinitionVisibleFromSource(*definition, *sourceFile) &&
+					definitionCouldMatchReference(*definition, *activeResolvingReference))
 					queueReferenceForRematch(activeResolvingReference);
 			}
 			auto it = definitionToReferences.find(lessDef);
@@ -486,6 +565,8 @@ bool resolvePatterns(ParseContext &context) {
 				requireCompilerInvariant(sourceFile != nullptr, "stale match invalidation requires a source file");
 				if (!isPatternDefinitionVisibleFromSource(*definition, *sourceFile))
 					continue;
+				if (!definitionCouldMatchReference(*definition, *ref))
+					continue;
 				queueReferenceForRematch(ref);
 			}
 		}
@@ -493,8 +574,11 @@ bool resolvePatterns(ParseContext &context) {
 
 	// Helper: add a definition to the pattern tree.
 	auto addDefinitionToTree = [&](PatternDefinition *definition, SectionType treeType) {
+		if (context.demandBodiesForDefinition)
+			context.demandBodiesForDefinition(*definition);
 		context.patternTrees[(size_t)treeType]->addPatternDefinition(definition, treeType);
-		traceResolution("add " + definitionTraceId(definition) + " tree=" + std::to_string((int)treeType));
+		failedBodyWorklist.notifyAddedDefinition(*definition);
+		TRACE_RESOLUTION("add " + definitionTraceId(definition) + " tree=" + std::to_string((int)treeType));
 		invalidateStaleMatches(definition, treeType);
 	};
 
@@ -522,10 +606,12 @@ bool resolvePatterns(ParseContext &context) {
 		if (activeResolvingReference && activeResolvingMatch && patternMatchUsesDefinition(*activeResolvingMatch, &definition))
 			queueReferenceForRematch(activeResolvingReference);
 
+		if (context.demandBodiesForDefinition)
+			context.demandBodiesForDefinition(definition);
 		tree->removePatternDefinition(&definition);
 		mutation();
 		tree->addPatternDefinition(&definition, treeType);
-		traceResolution("reindex " + definitionTraceId(&definition) + " tree=" + std::to_string((int)treeType));
+		TRACE_RESOLUTION("reindex " + definitionTraceId(&definition) + " tree=" + std::to_string((int)treeType));
 		invalidateStaleMatches(&definition, treeType);
 		staleInvalidationOccurred = true;
 	};
@@ -533,6 +619,7 @@ bool resolvePatterns(ParseContext &context) {
 		ParseContext &context;
 		~IndexedPatternMutationScope() { context.indexedPatternDefinitionMutation = {}; }
 	} indexedPatternMutationScope{context};
+	context.resolutionSetupMilliseconds += resolutionMilliseconds(setupStart);
 
 	auto resolveReferencesAndDefinitions = [&]() -> bool {
 		for (int resolutionIteration = 0; resolutionIteration < context.options.maxResolutionIterations;
@@ -541,7 +628,7 @@ bool resolvePatterns(ParseContext &context) {
 			bool madeProgress = false;
 			staleInvalidationOccurred = false;
 			size_t sectionsBefore = unResolvedSections.size();
-			traceResolution(
+			TRACE_RESOLUTION(
 				"iter " + std::to_string(resolutionIteration) + " begin sections=" + std::to_string(unResolvedSections.size()) +
 				" body_refs=" + std::to_string(bodyReferences.size())
 			);
@@ -552,10 +639,11 @@ bool resolvePatterns(ParseContext &context) {
 				sectionList << "iter " << resolutionIteration << " section-list";
 				for (Section *section : debugSections)
 					sectionList << " | " << sectionTraceId(section);
-				traceResolution(sectionList.str());
+				TRACE_RESOLUTION(sectionList.str());
 			}
 
 			// each iteration, we go over all sections first
+			auto definitionStart = ResolutionClock::now();
 			std::erase_if(unResolvedSections, [&](Section *section) {
 				section->patternDefinitionsResolved = true;
 				for (PatternDefinition *definition : section->patternDefinitions) {
@@ -592,35 +680,51 @@ bool resolvePatterns(ParseContext &context) {
 				}
 				return section->patternDefinitionsResolved;
 			});
+			context.resolutionDefinitionMilliseconds += resolutionMilliseconds(definitionStart);
 			if (unResolvedSections.size() < sectionsBefore) {
 				madeProgress = true;
 			}
 			if (staleInvalidationOccurred) {
 				madeProgress = true;
 			}
-			if (unResolvedSections.empty()) {
-				bool namesChanged = indexDataDeclarationNames(context, globalReferences);
-				namesChanged |= indexDataDeclarationNames(context, bodyReferences);
-				if (namesChanged) {
-					failedBodyMatchDependencies.clear();
-					madeProgress = true;
+			declarationNames.add(globalReferences);
+			declarationNames.add(bodyReferences);
+			std::unordered_set<Section *> changedScopes;
+			if (declarationNames.refresh(context, changedScopes)) {
+				for (PatternReference *reference : referencesAffectedByDataNames(definitionReferences, changedScopes)) {
+					if (reference->match)
+						queueReferenceForRematch(reference);
+					else
+						for (Section *section = reference->range().section(); section; section = section->parent)
+							if (!section->patternDefinitions.empty())
+								appendUniqueSection(pendingPromotionCleanupSections, section);
 				}
+				failedBodyWorklist.invalidateExplicitVariableNames();
+				appendRequeuedReferences();
+				continue;
 			}
 
+			failedBodyWorklist.setUnmatchedVariablesAllowed(unResolvedSections.empty());
+			if (failedBodyWorklist.drain(bodyReferences))
+				madeProgress = true;
 			appendRequeuedReferences();
 			activeResolvingReference = nullptr;
 			activeResolvingMatch = nullptr;
 			activeReferenceNeedsRematch = false;
 			bool deferredActiveRematch = false;
+			auto bodyStart = ResolutionClock::now();
 			bool resolvedReference = resolveReferences(
 				context, bodyReferences, true, unResolvedSections.empty(), failedBodyMatchDependencies, &definitionToReferences,
 				"body", &activeResolvingReference, &activeResolvingMatch, &activeReferenceNeedsRematch, &deferredActiveRematch,
-				&pendingPromotionCleanupSections
+				&pendingPromotionCleanupSections, &failedBodyWorklist
 			);
+			context.resolutionBodyMilliseconds += resolutionMilliseconds(bodyStart);
 			activeResolvingReference = nullptr;
 			activeResolvingMatch = nullptr;
 			activeReferenceNeedsRematch = false;
-			bool appendedAfterResolution = appendRequeuedReferences();
+			bool wokenAfterResolution = failedBodyWorklist.drain(bodyReferences);
+			bool requeuedAfterResolution = appendRequeuedReferences();
+			bool appendedAfterResolution = wokenAfterResolution || requeuedAfterResolution;
 			if (resolvedReference || deferredActiveRematch || appendedAfterResolution || staleInvalidationOccurred) {
 				madeProgress = true;
 			}
@@ -639,8 +743,16 @@ bool resolvePatterns(ParseContext &context) {
 					madeProgress = true;
 			}
 
-			if (unResolvedSections.empty() && bodyReferences.empty())
+			if (reactivateCachedClassifications(
+					context, skippedCachedBodies, bodyReferences, unResolvedSections, definitionToReferences,
+					queueReferenceForRematch, definitionReferences
+				)) {
+				appendRequeuedReferences();
+				continue;
+			}
+			if (unResolvedSections.empty() && bodyReferences.empty() && !failedBodyWorklist.hasWaiting()) {
 				break;
+			}
 
 			// Deadlock detection: if no progress was made, we have a cycle (self-recursion,
 			// mutual recursion, or any dependency loop). Break the cycle by force-resolving
@@ -655,7 +767,11 @@ bool resolvePatterns(ParseContext &context) {
 					collectPromotablePatternNames(section, promotableNames, visitedSections);
 					if (promotableNames.empty())
 						continue;
-					for (PatternReference *reference : bodyReferences) {
+					std::vector<PatternReference *> candidateReferences(bodyReferences.begin(), bodyReferences.end());
+					for (PatternReference *reference : failedBodyWorklist.blockedReferences())
+						if (failedBodyWorklist.isWaiting(reference))
+							candidateReferences.push_back(reference);
+					for (PatternReference *reference : candidateReferences) {
 						Section *referenceSection = reference->range().section();
 						if (!sectionContainsOrIsAncestorOf(section, referenceSection))
 							continue;
@@ -669,7 +785,7 @@ bool resolvePatterns(ParseContext &context) {
 							continue;
 						if (promotePatternNameInSectionChain(context, referenceSection, element.text, reference->range())) {
 							promotedCyclicParameter = true;
-							traceResolution(
+							TRACE_RESOLUTION(
 								"iter " + std::to_string(resolutionIteration) + " cyclic promote '" + element.text + "' from " +
 								referenceTraceId(reference)
 							);
@@ -677,10 +793,10 @@ bool resolvePatterns(ParseContext &context) {
 					}
 				}
 				if (promotedCyclicParameter) {
-					computeVariableLikeCounts(unResolvedSections);
+					computeVariableLikeCounts(context, unResolvedSections);
 					continue;
 				}
-				traceResolution("iter " + std::to_string(resolutionIteration) + " deadlock force-resolve");
+				TRACE_RESOLUTION("iter " + std::to_string(resolutionIteration) + " deadlock force-resolve");
 				if (unResolvedSections.empty())
 					break; // no sections to force-resolve and no progress — truly stuck
 				// Force-resolve all remaining sections by adding their definitions as-is.
@@ -703,11 +819,13 @@ bool resolvePatterns(ParseContext &context) {
 		}
 
 		auto emitUnresolvedPatternDiagnostics = [&]() {
-			traceResolution(
+			TRACE_RESOLUTION(
 				"failed sections=" + std::to_string(unResolvedSections.size()) + " body_refs=" +
 				std::to_string(bodyReferences.size()) + " global_refs=" + std::to_string(globalReferences.size())
 			);
-			for (Section *sec : unResolvedSections) {
+			std::vector<Section *> sections(unResolvedSections.begin(), unResolvedSections.end());
+			std::sort(sections.begin(), sections.end(), sectionComesBefore);
+			for (Section *sec : sections) {
 				for (PatternDefinition *def : sec->patternDefinitions) {
 					context.diagnostics.push_back(Diagnostic(
 						context, Diagnostic::Level::Error, "unresolved pattern definition", def->range, "pattern",
@@ -723,16 +841,46 @@ bool resolvePatterns(ParseContext &context) {
 				appendUnusedLiteralParameterNotes(context, reference, diagnostic);
 				context.diagnostics.push_back(std::move(diagnostic));
 			};
-			for (PatternReference *reference : bodyReferences) {
+			std::vector<PatternReference *> unresolvedBody(bodyReferences.begin(), bodyReferences.end());
+			for (PatternReference *reference : failedBodyWorklist.blockedReferences())
+				if (failedBodyWorklist.isWaiting(reference))
+					unresolvedBody.push_back(reference);
+			orderSourceReferences(unresolvedBody);
+			for (PatternReference *reference : unresolvedBody)
 				emitReferenceDiagnostic(reference);
-			}
-			for (PatternReference *reference : globalReferences) {
+			std::vector<PatternReference *> unresolvedGlobals(globalReferences.begin(), globalReferences.end());
+			orderSourceReferences(unresolvedGlobals);
+			for (PatternReference *reference : unresolvedGlobals) {
 				emitReferenceDiagnostic(reference);
 			}
 		};
 
 		// Commit phase 1 only after definitions and definition bodies are fully resolved.
-		if (!unResolvedSections.empty() || !bodyReferences.empty()) {
+		if (!unResolvedSections.empty() || !bodyReferences.empty() || failedBodyWorklist.hasWaiting()) {
+			emitUnresolvedPatternDiagnostics();
+			return false;
+		}
+		replayCachedBodies(context, deferredBodyReferences, skippedCachedBodies);
+		if (context.prepareDeferredMatcherReplay && context.patternPrecedenceRevision == 0)
+			context.prepareDeferredMatcherReplay(deferredBodyReferences);
+		{
+			auto bodyStart = ResolutionClock::now();
+			restoreDeferredBodyReferences(context, deferredBodyReferences);
+			context.resolutionBodyMilliseconds += resolutionMilliseconds(bodyStart);
+		}
+		for (int iteration = 0; iteration < context.options.maxResolutionIterations && !deferredBodyReferences.empty();
+			 iteration++) {
+			auto bodyStart = ResolutionClock::now();
+			bool resolved = resolveReferences(
+				context, deferredBodyReferences, true, true, failedBodyMatchDependencies, &definitionToReferences,
+				"deferred-body"
+			);
+			context.resolutionBodyMilliseconds += resolutionMilliseconds(bodyStart);
+			if (!resolved)
+				break;
+		}
+		if (!deferredBodyReferences.empty()) {
+			bodyReferences.splice(bodyReferences.end(), deferredBodyReferences);
 			emitUnresolvedPatternDiagnostics();
 			return false;
 		}
@@ -762,15 +910,28 @@ bool resolvePatterns(ParseContext &context) {
 	while (true) {
 		if (!resolveReferencesAndDefinitions())
 			return false;
+		if (context.recordMatcherResult) {
+			const auto captureInitialKeys = [&](auto &&self, Section *section) -> void {
+				for (PatternReference *reference : section->patternReferences)
+					reference->initialMatcherKey = precedencePass == 0 ? reference->incrementalMatcherKey : "";
+				for (Section *child : section->children)
+					self(self, child);
+			};
+			captureInitialKeys(captureInitialKeys, context.mainSection);
+		}
 		if (precedencePass == 0 && !prepareDeferredSectionBodies(context))
 			return false;
+		auto precedenceStart = ResolutionClock::now();
 		if (!resolvePatternPrecedence(context))
 			return false;
+		context.resolutionPrecedenceMilliseconds += resolutionMilliseconds(precedenceStart);
 		context.compilationStage = ParseContext::CompilationStage::ResolvedPatternPrecedence;
 		precedenceNeedsRebuild = false;
 		PrecedenceMatchChanges changes;
+		auto rematchStart = ResolutionClock::now();
 		if (!collectPrecedenceMatchChanges(context, changes))
 			return false;
+		context.resolutionRematchMilliseconds += resolutionMilliseconds(rematchStart);
 		for (auto &[reference, match] : changes) {
 			std::vector<Section *> affectedSections;
 			removeVariableReferencesFromMatch(context, reference, *reference->match, affectedSections, false);
@@ -816,58 +977,11 @@ bool resolvePatterns(ParseContext &context) {
 
 	emitExplicitDefinitionParameterAmbiguityWarnings(context);
 	// All patterns resolved — expand expressions and resolve variable references
+	context.sourceSyntaxResolutionComplete = true;
 	for (CodeLine *line : context.codeLines) {
-		if (line->expression)
+		if (line->expression.materialized())
 			expandExpression(line->expression, line->section);
 	}
-	std::vector<std::string> unresolvedNames;
-	unresolvedNames.reserve(context.unresolvedVariableReferences.size());
-	for (auto &[name, _] : context.unresolvedVariableReferences)
-		unresolvedNames.push_back(name);
-	std::sort(unresolvedNames.begin(), unresolvedNames.end());
-
-	for (const std::string &name : unresolvedNames) {
-		auto refsIt = context.unresolvedVariableReferences.find(name);
-		if (refsIt == context.unresolvedVariableReferences.end())
-			continue;
-		auto &references = refsIt->second;
-		bool isGlobal = context.declaredGlobalVariables.contains(name);
-
-		std::unordered_map<VariableReference *, Section *> referenceOwners;
-		std::unordered_map<Section *, VariableReference *> earliestImplicitSectionReferences;
-		for (VariableReference *ref : references) {
-			Section *sec = ref->range.section();
-			if (Section *explicitSection = visibleExplicitVariableSection(sec, name, ref)) {
-				referenceOwners[ref] = explicitSection;
-				continue;
-			}
-			auto [existing, inserted] = earliestImplicitSectionReferences.emplace(sec, ref);
-			if (!inserted && variableReferenceSourcePosition(ref) < variableReferenceSourcePosition(existing->second))
-				existing->second = ref;
-		}
-		std::unordered_map<Section *, Section *> implicitSectionOwners;
-		for (const auto &[sec, _] : earliestImplicitSectionReferences) {
-			implicitSectionOwners[sec] = highestImplicitVariableSection(sec, name, earliestImplicitSectionReferences);
-		}
-		std::unordered_map<Section *, std::vector<VariableReference *>> groups;
-		for (VariableReference *ref : references) {
-			auto explicitOwner = referenceOwners.find(ref);
-			Section *owner =
-				explicitOwner != referenceOwners.end() ? explicitOwner->second : implicitSectionOwners.at(ref->range.section());
-			groups[owner].push_back(ref);
-		}
-		std::vector<Section *> orderedGroupSections;
-		orderedGroupSections.reserve(groups.size());
-		for (auto &[highestSection, _] : groups)
-			orderedGroupSections.push_back(highestSection);
-		std::sort(orderedGroupSections.begin(), orderedGroupSections.end(), sectionComesBefore);
-
-		for (Section *highestSection : orderedGroupSections) {
-			auto groupIt = groups.find(highestSection);
-			if (groupIt == groups.end())
-				continue;
-			materializeVariableGroup(name, highestSection, groupIt->second, isGlobal);
-		}
-	}
+	materializeVariableGroups(context);
 	return true;
 }

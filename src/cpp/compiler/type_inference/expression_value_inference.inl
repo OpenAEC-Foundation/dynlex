@@ -9,13 +9,10 @@ void ExpressionInferenceSupport::inferLiteral() {
 				expr->range, "number rule literal unrepresentable", "message",
 				{{"rule", std::string(typing.unrepresentableBy->range.subString)}}
 			);
-			context.typeFailureRelatedInfo.push_back(
-				{renderConfiguredMessage(
-					 syntaxConfigForRange(context.parseContext, expr->range), "number rule literal unrepresentable",
-					 "related rule"
-				 ),
-				 typing.unrepresentableBy->range}
-			);
+			context.typeFailureRelatedInfo.push_back(configuredRelatedInfo(
+				context.parseContext, expr->range, "number rule literal unrepresentable", "related rule",
+				typing.unrepresentableBy->range
+			));
 			return;
 		}
 		// A literal's typing does not depend on how its line is grouped, so trials record it too.
@@ -53,6 +50,10 @@ void ExpressionInferenceSupport::inferArgumentPack() {
 		CompileTimeValue forwarded = resolveStoredCompileTimeValue(argument, flexBindingFrameStack, &context);
 		if (expr->arguments.size() == 1 && std::holds_alternative<ArgumentPackValue>(forwarded))
 			pack = std::get<ArgumentPackValue>(std::move(forwarded));
+		// A reference already owns its caller expression and bindings. Wrapping
+		// it again hides the same argument from recursive expansion detection.
+		else if (const auto *reference = std::get_if<ExpressionCapture>(&forwarded))
+			pack.elements.push_back(*reference);
 		else
 			pack.elements.push_back(captureExpression(context.parseContext, expr, index, flexBindingFrameStack));
 	}
@@ -81,6 +82,8 @@ bool ExpressionInferenceSupport::inferArrayLiteral() {
 	expr->type = DataType(DataType::Kind::Array);
 	expr->type.arraySize = static_cast<int>(expr->arguments.size());
 	expr->type.arrayElementType = std::make_shared<DataType>(elementType);
+	if (typeHasManagedLifecycle(expr->type))
+		markCurrentInstantiationImpure(context);
 	return true;
 }
 
@@ -91,7 +94,8 @@ bool ExpressionInferenceSupport::inferVariable() {
 		ResolvedBindingLayers resolvedBinding = resolveVariableBindingWithCallerScope(expr, flexBindingFrameStack);
 		Expression *flexBinding = resolvedBinding.expression;
 		if (flexBinding && flexBinding != expr) {
-			bool reusable = flexBinding->type.isDeduced() && context.inferredArguments->reusable(flexBinding);
+			bool reusable = flexBinding->type.isDeduced() &&
+							context.inferredArguments->replay(flexBinding, resolvedBinding.bindingFrameStack);
 			if (!reusable) {
 				// A binding belongs to the caller, outside this expression's
 				// grouping snapshot. Rejected trials must restore its selected
@@ -121,9 +125,7 @@ bool ExpressionInferenceSupport::inferVariable() {
 		Variable *var = sec ? sec->findVariable(expr->variable) : nullptr;
 		if (!var) {
 			context.typesValid = false;
-			context.setTypeFailure(renderConfiguredMessage(
-				syntaxConfigForRange(context.parseContext, expr->range), "unknown variable", "message", {{"name", varName}}
-			));
+			context.setConfiguredTypeFailure(expr->range, "unknown variable", "message", {{"name", varName}});
 			if (!context.trial)
 				context.addDiagnosticWithCurrentTrace(
 					Diagnostic(context.parseContext, Diagnostic::Level::Error, "unknown variable", expr->range, "name", varName)
@@ -134,8 +136,14 @@ bool ExpressionInferenceSupport::inferVariable() {
 			Expression *initializer = var->dataInitializer;
 			Section *definition = initializer->patternMatch->matchingDefinitions.front()->section;
 			if (definition->dataSection && definition->dataSection->resultType) {
-				Expression *resultType = definition->dataSection->resultType;
+				// Metadata is a template, just like a body field's constraint. Its
+				// inferred type and value must belong to the same trial context.
+				auto storage = context.createExpressionStorage();
+				Expression *resultType =
+					context.parseContext.cloneExpressionTree(definition->dataSection->resultType, *storage);
 				ensureExpressionType(resultType, context, flexBindingFrameStack);
+				if (!context.typesValid)
+					return false;
 				auto type = getCompileTimeTypeReferenceValue(context.lookupExpressionValue(resultType));
 				if (!type) {
 					context.fail(
@@ -148,6 +156,13 @@ bool ExpressionInferenceSupport::inferVariable() {
 				var->type = type->type.toReferencedType();
 			}
 		}
+		if (var->isGlobal)
+			context.noteAccessedGlobalReference(var->definition);
+		if (var->isGlobal && var->dataInitializer && !expressionIsLValueOnlyUse(context, expr)) {
+			// Pure execution may discover the value after inference visits this read.
+			// An engaged null scope retains entry execution, rather than only source.
+			context.recordBodyRead(*context.parseContext.mainSection, std::shared_ptr<const VariableStorageScope>{});
+		}
 		if (context.currentInstantiation && var->isGlobal && !var->dataInitializer && !expressionIsLValueOnlyUse(context, expr))
 			markCurrentInstantiationImpure(context);
 		restoreRefinedVariableType(expr, var, context);
@@ -155,6 +170,15 @@ bool ExpressionInferenceSupport::inferVariable() {
 			expr->type = var->type;
 		else if (var->declaredType.isDeduced() && expressionIsLValueOnlyUse(context, expr))
 			expr->type = var->declaredType;
+		if (context.parseContext.incrementalPreinferenceActive && var->isGlobal && !expr->type.isDeduced() &&
+			!expressionIsLValueOnlyUse(context, expr)) {
+			context.fail(context.setConfiguredTypeFailure(expr->range, "variable has no type", "message", {{"name", varName}}));
+			return false;
+		}
+		if (!expr->type.isDeduced())
+			expr->memoryFacts.value = std::make_shared<Diagnostic>(
+				context.parseContext, Diagnostic::Level::Error, "variable has no type", expr->range, "name", varName
+			);
 	}
 	context.setExpressionValue(expr, inferVariableCompileTimeValue(expr, context, flexBindingFrameStack));
 	if (expr->type.kind == DataType::Kind::ArgumentReference && !context.inferringReferenceAssignmentTarget) {

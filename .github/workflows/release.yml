@@ -51,7 +51,9 @@ jobs:
           key: llvm-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('metadata/LLVM_TOOLCHAIN', 'scripts/llvm_toolchain.sh') }}
 
       - name: Install dependencies
-        run: ./scripts/install.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./scripts/install.sh
 
       - name: Build and test (Release)
         run: |
@@ -318,13 +320,24 @@ jobs:
           submodules: true
 
       - name: Restore pinned LLVM toolchain
-        uses: actions/cache@v6
+        id: llvm
+        uses: actions/cache/restore@v6
         with:
           path: .cache/llvm-toolchain
           key: llvm-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('metadata/LLVM_TOOLCHAIN', 'scripts/llvm_toolchain.sh') }}
 
       - name: Install dependencies
         run: ./scripts/install.sh
+
+      - name: Build pinned LLVM toolchain
+        run: ./scripts/build_llvm.sh native
+
+      - name: Save pinned LLVM toolchain
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/llvm-toolchain
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
 
       - name: Build and test (Release)
         run: |
@@ -625,6 +638,7 @@ jobs:
       - name: Install package and validate
         run: |
           set -euo pipefail
+          ./scripts/prepare_ubuntu_ci.sh
           ls -lah release-artifacts/linux
           if [[ "$(uname -m)" != "${{ matrix.machine_architecture }}" ]]; then
             echo "Expected ${{ matrix.machine_architecture }} runner, found $(uname -m)." >&2
@@ -632,11 +646,11 @@ jobs:
           fi
           PACKAGE_NAME="$(./scripts/release-asset.sh name '${{ matrix.asset_id }}')"
           if [[ "${{ matrix.format }}" == "deb" ]]; then
-            sudo ./web/install.sh "release-artifacts/linux/$PACKAGE_NAME"
+            sudo ./scripts/install_release.sh "release-artifacts/linux/$PACKAGE_NAME"
             DYNLEX_BIN="$(command -v dynlex)"
           else
             INSTALL_PREFIX="$RUNNER_TEMP/dynlex-tar-install"
-            ./web/install.sh \
+            ./scripts/install_release.sh \
               --prefix "$INSTALL_PREFIX" \
               "release-artifacts/linux/$PACKAGE_NAME"
             DYNLEX_BIN="$INSTALL_PREFIX/bin/dynlex"
@@ -656,35 +670,9 @@ jobs:
             -o "$SMOKE_ROOT/font-link"
           "$SMOKE_ROOT/font-link"
           sudo apt-get update
-          sudo apt-get install --yes xvfb
-          "$DYNLEX_BIN" tests/release/font_render_smoke.dl \
-            -o "$SMOKE_ROOT/font-render"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/font-render"
-          "$DYNLEX_BIN" tests/release/graphics_texture_resource_smoke.dl \
-            -o "$SMOKE_ROOT/graphics-texture-resource"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/graphics-texture-resource"
-          "$DYNLEX_BIN" tests/release/mouse_input_smoke.dl \
-            -o "$SMOKE_ROOT/mouse-input"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/mouse-input"
-          "$DYNLEX_BIN" tests/release/graphics_scroll_callback_smoke.dl \
-            -o "$SMOKE_ROOT/graphics-scroll-callback"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/graphics-scroll-callback"
-          "$DYNLEX_BIN" tests/release/graphics_keyboard_state_smoke.dl \
-            -o "$SMOKE_ROOT/graphics-keyboard-state"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/graphics-keyboard-state"
-          "$DYNLEX_BIN" tests/release/graphics_window_application_state_smoke.dl \
-            -o "$SMOKE_ROOT/graphics-window-application-state"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/graphics-window-application-state"
-          "$DYNLEX_BIN" tests/release/graphics_hidden_window_smoke.dl \
-            -o "$SMOKE_ROOT/graphics-hidden-window"
-          xvfb-run --auto-servernum --server-args="-screen 0 128x64x24" \
-            "$SMOKE_ROOT/graphics-hidden-window"
+          sudo apt-get install --yes xvfb mesa-vulkan-drivers
+          python3 -B tests/release/test_installed_fixtures.py
+          python3 -B scripts/test_release_fixtures.py "$DYNLEX_BIN" --run
 
   smoke-windows:
     needs: [package-windows]

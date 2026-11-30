@@ -61,6 +61,7 @@ enum class IntrinsicTargets { All, Native, NativeOrWasm };
 	X(LifecycleValue, "lifecycle value", 1, IntrinsicReturnKind::Custom, 0, 0, IntrinsicPurityKind::Pure)                      \
 	X(Discard, "discard", 2, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Pure)                                       \
 	X(Store, "store", 3, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Custom)                                         \
+	X(Assign, "assign", 3, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Custom)                                       \
 	X(StoreAt, "store at", 3, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Impure)                                    \
 	X(InitializeAt, "initialize at", 3, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Impure)                          \
 	X(DestroyAt, "destroy at", 2, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Impure)                                \
@@ -80,9 +81,15 @@ enum class IntrinsicTargets { All, Native, NativeOrWasm };
 	X(DefaultCase, "default case", 1, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Pure)                              \
 	X(ShaderOutput, "shader output", 2, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Impure)                          \
 	X(ShaderInput, "shader input", 2, IntrinsicReturnKind::Custom, 0, 0, IntrinsicPurityKind::Impure)                          \
-	X(ShaderInterpolantOutput, "shader interpolant output", 6, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Impure)   \
-	X(ShaderInterpolantInput, "shader interpolant input", 2, IntrinsicReturnKind::Custom, 0, 0, IntrinsicPurityKind::Impure)   \
-	X(ShaderUniform, "shader uniform", 3, IntrinsicReturnKind::Float, 1, 2, IntrinsicPurityKind::Impure)                       \
+	X(ShaderVertexInput, "shader vertex input", 4, IntrinsicReturnKind::Custom, 1, 3, IntrinsicPurityKind::Impure)             \
+	X(ShaderInterpolantOutput, "shader interpolant output", 5, IntrinsicReturnKind::Void, 1, 3, IntrinsicPurityKind::Impure)   \
+	X(ShaderInterpolantInput, "shader interpolant input", 5, IntrinsicReturnKind::Custom, 1, 4, IntrinsicPurityKind::Impure)   \
+	X(ShaderUniform, "shader uniform", 4, IntrinsicReturnKind::Custom, 1, 3, IntrinsicPurityKind::Impure)                      \
+	X(ShaderImage, "shader image", 5, IntrinsicReturnKind::Custom, 1, 4, IntrinsicPurityKind::Pure)                            \
+	X(ShaderSampler, "shader sampler", 4, IntrinsicReturnKind::Custom, 1, 3, IntrinsicPurityKind::Pure)                        \
+	X(ShaderSampleLevel, "shader sample level", 5, IntrinsicReturnKind::Custom, 1, 2, IntrinsicPurityKind::Impure)             \
+	X(ShaderSampleCompare, "shader sample compare", 5, IntrinsicReturnKind::Float, 1, 2, IntrinsicPurityKind::Impure)          \
+	X(ShaderDerivative, "shader derivative", 3, IntrinsicReturnKind::Custom, 1, 1, IntrinsicPurityKind::Impure)                \
 	X(ExtractElement, "extract element", 3, IntrinsicReturnKind::Custom, 0, 0, IntrinsicPurityKind::Pure)                      \
 	X(InsertElement, "insert element", 4, IntrinsicReturnKind::Custom, 0, 0, IntrinsicPurityKind::Pure)                        \
 	X(Function, "function", 2, IntrinsicReturnKind::Custom, 1, 1, IntrinsicPurityKind::Pure)                                   \
@@ -118,8 +125,8 @@ enum class IntrinsicTargets { All, Native, NativeOrWasm };
 	X(AtomicFetchSub, "atomic fetch sub", 4, IntrinsicReturnKind::Custom, 3, 3, IntrinsicPurityKind::Impure)
 
 #define DYNLEX_INTRINSIC_RANGED_TABLE(X)                                                                                       \
-	X(Construct, "construct", 2, -1, IntrinsicReturnKind::Custom, 1, 1, IntrinsicPurityKind::Pure, IntrinsicTargets::All)      \
-	X(Return, "return", 1, 2, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Pure, IntrinsicTargets::All)               \
+	X(Construct, "construct", 2, -1, IntrinsicReturnKind::Custom, 1, 1, IntrinsicPurityKind::Custom, IntrinsicTargets::All)    \
+	X(Return, "return", 1, 2, IntrinsicReturnKind::Void, 0, 0, IntrinsicPurityKind::Custom, IntrinsicTargets::All)             \
 	X(Call, "call", 4, -1, IntrinsicReturnKind::Custom, 1, 3, IntrinsicPurityKind::Impure, IntrinsicTargets::NativeOrWasm)     \
 	X(VariadicCall, "variadic call", 5, -1, IntrinsicReturnKind::Custom, 1, 4, IntrinsicPurityKind::Impure,                    \
 	  IntrinsicTargets::NativeOrWasm)                                                                                          \
@@ -328,16 +335,23 @@ constexpr IntrinsicPurityKind intrinsicPurityKind(IntrinsicKind kind) {
 	}
 }
 
+constexpr bool isVariableStoreIntrinsic(IntrinsicKind kind) {
+	return kind == IntrinsicKind::Store || kind == IntrinsicKind::Assign;
+}
+
 constexpr bool isAlwaysPureIntrinsicKind(IntrinsicKind kind) { return intrinsicPurityKind(kind) == IntrinsicPurityKind::Pure; }
 
 constexpr bool isShaderRuntimeIntrinsicKind(IntrinsicKind kind) {
-	return kind == IntrinsicKind::ShaderInput || kind == IntrinsicKind::ShaderInterpolantInput ||
-		   kind == IntrinsicKind::ShaderInterpolantOutput || kind == IntrinsicKind::ShaderUniform ||
-		   kind == IntrinsicKind::ShaderOutput;
+	return kind == IntrinsicKind::ShaderInput || kind == IntrinsicKind::ShaderVertexInput ||
+		   kind == IntrinsicKind::ShaderInterpolantInput || kind == IntrinsicKind::ShaderInterpolantOutput ||
+		   kind == IntrinsicKind::ShaderUniform || kind == IntrinsicKind::ShaderOutput || kind == IntrinsicKind::ShaderImage ||
+		   kind == IntrinsicKind::ShaderSampler || kind == IntrinsicKind::ShaderSampleLevel ||
+		   kind == IntrinsicKind::ShaderSampleCompare || kind == IntrinsicKind::ShaderDerivative;
 }
 
 static_assert(isAlwaysPureIntrinsicKind(IntrinsicKind::Multiply));
-static_assert(isAlwaysPureIntrinsicKind(IntrinsicKind::Return));
+static_assert(intrinsicPurityKind(IntrinsicKind::Return) == IntrinsicPurityKind::Custom);
+static_assert(intrinsicPurityKind(IntrinsicKind::Construct) == IntrinsicPurityKind::Custom);
 static_assert(intrinsicPurityKind(IntrinsicKind::Store) == IntrinsicPurityKind::Custom);
 static_assert(intrinsicPurityKind(IntrinsicKind::Property) == IntrinsicPurityKind::Custom);
 static_assert(intrinsicPurityKind(IntrinsicKind::Call) == IntrinsicPurityKind::Impure);

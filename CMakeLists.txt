@@ -2,15 +2,7 @@
 # Specify minimum CMake version and project name
 #
 cmake_minimum_required (VERSION 3.21)
-set(DYNLEX_VERSION_FILE "${CMAKE_SOURCE_DIR}/metadata/VERSION")
-if(NOT EXISTS "${DYNLEX_VERSION_FILE}")
-    message(FATAL_ERROR "Missing VERSION file at ${DYNLEX_VERSION_FILE}")
-endif()
-file(READ "${DYNLEX_VERSION_FILE}" DYNLEX_VERSION_RAW)
-string(STRIP "${DYNLEX_VERSION_RAW}" DYNLEX_VERSION)
-if(NOT DYNLEX_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
-    message(FATAL_ERROR "Invalid version in VERSION file: '${DYNLEX_VERSION}'")
-endif()
+include(cmake/ProjectVersion.cmake)
 project (dynlex VERSION ${DYNLEX_VERSION})
 
 include(GNUInstallDirs)
@@ -128,6 +120,15 @@ endforeach()
 set(DYNLEX_REQUIRED_LLVM_VERSION "${DYNLEX_LLVM_MAJOR}")
 
 find_package(LLVM REQUIRED CONFIG)
+if(NOT LLVM_ENABLE_RTTI)
+    # LLVM's ValueMap callback subclasses must use the library's RTTI setting.
+    # Other compiler files use RTTI for DynLex's own section hierarchy.
+    if(MSVC)
+        set_property(SOURCE src/cpp/compiler/incrementalCompilation.cpp src/cpp/compiler/incrementalModulePartition.cpp APPEND PROPERTY COMPILE_OPTIONS /GR-)
+    else()
+        set_property(SOURCE src/cpp/compiler/incrementalCompilation.cpp src/cpp/compiler/incrementalModulePartition.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-rtti)
+    endif()
+endif()
 message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
 
@@ -181,6 +182,12 @@ endif()
 find_package(LLD REQUIRED CONFIG
     PATHS "${DYNLEX_LLVM_INSTALL_DIR}/lib/cmake/lld" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 include_directories(SYSTEM ${LLD_INCLUDE_DIRS})
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${DYNLEX_LLVM_METADATA_FILE}"
+    "${DYNLEX_LLVM_TOOLCHAIN_MARKER}"
+    "${DYNLEX_LLVM_VCS_HEADER}"
+    "${DYNLEX_LLD_TOOLCHAIN_MARKER}"
+)
 
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
 separate_arguments(DYNLEX_LLVM_COMPILE_OPTIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
@@ -190,7 +197,6 @@ separate_arguments(DYNLEX_LLVM_COMPILE_OPTIONS NATIVE_COMMAND "${LLVM_DEFINITION
 #
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set (CMAKE_VERBOSE_MAKEFILE 0) # 1 should be used for debugging
-set (CMAKE_SUPPRESS_REGENERATION TRUE) # Suppresses ZERO_CHECK
 set(CMAKE_CXX_STANDARD 23)
 option(DYNLEX_WEB "Build browser compiler target (Emscripten)" OFF)
 
@@ -289,6 +295,8 @@ set(DYNLEX_LLVM_COMMON_COMPONENTS
 # Native builds additionally need the host backend.
 set(DYNLEX_LLVM_NATIVE_COMPONENTS
     ${DYNLEX_LLVM_COMMON_COMPONENTS}
+    linker
+    lto
     native
     SPIRV
 )
@@ -361,6 +369,7 @@ if(NOT EMSCRIPTEN)
         src/runtime/runtimeError.h
         src/runtime/runtimeText.h
         src/runtime/windowsEnvironment.h
+        src/runtime/windowsFileDisposition.h
     )
     if(WIN32)
         set(DYNLEX_WINDOWS_RUNTIME_COMPILER
@@ -457,8 +466,12 @@ if(NOT EMSCRIPTEN)
 
     endif()
 
-    add_executable (${PROJECT_NAME} ${DYNLEX_NATIVE_SOURCES} ${PROJECT_HEADERS}
-                                    ${PROJECT_CONFIGS})
+    set(DYNLEX_COMPILER_TEST_SOURCES ${DYNLEX_NATIVE_SOURCES})
+    list(FILTER DYNLEX_COMPILER_TEST_SOURCES EXCLUDE REGEX "src/cpp/main\\.cpp$")
+    add_library(dynlex_compiler_objects OBJECT ${DYNLEX_COMPILER_TEST_SOURCES})
+    add_dependencies(dynlex_compiler_objects dynlex_runtime)
+    add_executable (${PROJECT_NAME} src/cpp/main.cpp $<TARGET_OBJECTS:dynlex_compiler_objects>
+                                    ${PROJECT_HEADERS} ${PROJECT_CONFIGS})
     add_dependencies(${PROJECT_NAME} dynlex_runtime)
     target_compile_definitions(${PROJECT_NAME} PRIVATE
         DYNLEX_RUNTIME_LIBRARY_BUILD_PATH="${DYNLEX_RUNTIME_LIBRARY_BUILD_PATH}"
@@ -492,14 +505,29 @@ if(NOT EMSCRIPTEN)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    file(RELATIVE_PATH DYNLEX_PREFIX_FROM_BINARY_DIRECTORY
+        "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_PREFIX}")
+    file(RELATIVE_PATH DYNLEX_DATA_FROM_BINARY_DIRECTORY
+        "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_DATADIR}/dynlex")
+    set_property(SOURCE src/cpp/compiler/compilerInstallation.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "DYNLEX_BUILD_BINARY_DIRECTORY=\"$<TARGET_FILE_DIR:${PROJECT_NAME}>\""
+        "DYNLEX_PREFIX_FROM_BINARY_DIRECTORY=\"${DYNLEX_PREFIX_FROM_BINARY_DIRECTORY}\""
+        "DYNLEX_DATA_FROM_BINARY_DIRECTORY=\"${DYNLEX_DATA_FROM_BINARY_DIRECTORY}\"")
     target_compile_definitions(${PROJECT_NAME} PRIVATE DYNLEX_VERSION="${PROJECT_VERSION}")
+    target_compile_definitions(dynlex_compiler_objects PRIVATE
+        $<TARGET_PROPERTY:${PROJECT_NAME},COMPILE_DEFINITIONS>
+    )
+    target_compile_options(dynlex_compiler_objects PRIVATE
+        $<TARGET_PROPERTY:${PROJECT_NAME},COMPILE_OPTIONS>
+    )
+    target_link_libraries(dynlex_compiler_objects PRIVATE
+        $<TARGET_PROPERTY:${PROJECT_NAME},LINK_LIBRARIES>
+    )
 
-    set(DYNLEX_COMPILER_TEST_SOURCES ${DYNLEX_NATIVE_SOURCES})
-    list(FILTER DYNLEX_COMPILER_TEST_SOURCES EXCLUDE REGEX "src/cpp/main\\.cpp$")
     add_executable(
         dynlex_address_provenance_test EXCLUDE_FROM_ALL
         tests/cpp/addressProvenanceTest.cpp
-        ${DYNLEX_COMPILER_TEST_SOURCES}
+        $<TARGET_OBJECTS:dynlex_compiler_objects>
     )
     target_compile_definitions(dynlex_address_provenance_test PRIVATE
         $<TARGET_PROPERTY:${PROJECT_NAME},COMPILE_DEFINITIONS>
@@ -523,9 +551,24 @@ if(NOT EMSCRIPTEN)
     )
 
     add_executable(
+        dynlex_incremental_cache_entry_test EXCLUDE_FROM_ALL
+        tests/cpp/incrementalCacheEntryTest.cpp
+        $<TARGET_OBJECTS:dynlex_compiler_objects>
+    )
+    target_compile_definitions(dynlex_incremental_cache_entry_test PRIVATE
+        $<TARGET_PROPERTY:${PROJECT_NAME},COMPILE_DEFINITIONS>
+    )
+    target_compile_options(dynlex_incremental_cache_entry_test PRIVATE
+        $<TARGET_PROPERTY:${PROJECT_NAME},COMPILE_OPTIONS>
+    )
+    target_link_libraries(dynlex_incremental_cache_entry_test PRIVATE
+        $<TARGET_PROPERTY:${PROJECT_NAME},LINK_LIBRARIES>
+    )
+
+    add_executable(
         dynlex_expression_ownership_test EXCLUDE_FROM_ALL
         tests/cpp/expressionOwnershipTest.cpp
-        ${DYNLEX_COMPILER_TEST_SOURCES}
+        $<TARGET_OBJECTS:dynlex_compiler_objects>
     )
     target_compile_definitions(dynlex_expression_ownership_test PRIVATE
         $<TARGET_PROPERTY:${PROJECT_NAME},COMPILE_DEFINITIONS>
@@ -545,6 +588,17 @@ if(NOT EMSCRIPTEN)
     target_include_directories(dynlex_class_layout_test PRIVATE src/cpp)
     dynlex_link_llvm(dynlex_class_layout_test core support)
     set_target_properties(dynlex_class_layout_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+
+    add_executable(
+        dynlex_incremental_module_partition_test EXCLUDE_FROM_ALL
+        tests/cpp/incrementalModulePartitionTest.cpp
+        src/cpp/compiler/incrementalModulePartition.cpp
+    )
+    target_include_directories(dynlex_incremental_module_partition_test PRIVATE src/cpp)
+    dynlex_link_llvm(dynlex_incremental_module_partition_test core support asmparser transformutils)
+    set_target_properties(dynlex_incremental_module_partition_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
     )
 
@@ -569,6 +623,18 @@ if(NOT EMSCRIPTEN)
     dynlex_link_llvm(dynlex_native_target_test support targetparser)
     set_target_properties(dynlex_native_target_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+
+    add_executable(dynlex_cached_cbor_test tests/cpp/cachedCborTest.cpp tests/cpp/incrementalGraphCodecTest.cpp
+        src/cpp/compiler/cachedCbor.cpp src/cpp/compiler/incrementalGraphCodec.cpp)
+    target_include_directories(dynlex_cached_cbor_test PRIVATE src/cpp)
+    target_link_libraries(dynlex_cached_cbor_test PRIVATE nlohmann_json::nlohmann_json)
+    set_target_properties(dynlex_cached_cbor_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_custom_target(dynlex_required_test_tools DEPENDS
+        dynlex_numeric_literal_test
+        dynlex_class_layout_test
+        dynlex_incremental_cache_entry_test
+        dynlex_cached_cbor_test
     )
 
 
@@ -617,6 +683,11 @@ if(DYNLEX_WEB)
 
     set(DYNLEX_WEB_SOURCES ${PROJECT_SOURCES})
     list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/compiler/incrementalCompilation\\.cpp$")
+    list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/compiler/incrementalCacheEntry\\.cpp$")
+    list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/compiler/incrementalGraphCodec\\.cpp$")
+    list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/compiler/incrementalIRReuse\\.cpp$")
+    list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/compiler/incrementalDebugIR\\.cpp$")
+    list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/compiler/sourceLineIdentity\\.cpp$")
     list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/main\\.cpp$")
     list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/dap/.*\\.cpp$")
     list(FILTER DYNLEX_WEB_SOURCES EXCLUDE REGEX "src/cpp/lsp/tcpTransport\\.cpp$")
@@ -630,19 +701,20 @@ if(DYNLEX_WEB)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         LINK_DEPENDS "${DYNLEX_LIBRARY_SOURCES}"
     )
-    target_compile_definitions(dynlex_web PRIVATE DYNLEX_WEB=1 DYNLEX_VERSION="${PROJECT_VERSION}")
+    target_compile_definitions(dynlex_web PRIVATE DYNLEX_WEB=1)
     target_compile_options(dynlex_web PRIVATE "-fexceptions")
     target_link_libraries(dynlex_web PRIVATE nlohmann_json::nlohmann_json spirv-cross-core lldWasm)
     dynlex_link_llvm(dynlex_web ${DYNLEX_LLVM_COMMON_COMPONENTS} SPIRV)
 
     set(DYNLEX_WEB_EXPORTED_FUNCTIONS
-        "['_dynlex_web_init','_dynlex_web_set_main_source','_dynlex_web_compile_and_emit_wasm','_dynlex_web_compile_and_emit_shader_spirv','_dynlex_web_get_diagnostics_json','_dynlex_web_get_output_wasm_ptr','_dynlex_web_get_output_wasm_len','_dynlex_web_get_output_wasm_base64','_dynlex_web_get_output_shader_spirv_base64','_dynlex_web_get_shader_uniforms_json','_dynlex_web_get_compiler_log_json','_dynlex_web_lsp_exchange_json']"
+        "['_dynlex_web_init','_dynlex_web_set_main_source','_dynlex_web_set_import_sources','_dynlex_web_set_entry_file','_dynlex_web_compile_and_emit_wasm','_dynlex_web_compile_and_emit_shader_spirv','_dynlex_web_get_diagnostics_json','_dynlex_web_get_output_wasm_ptr','_dynlex_web_get_output_wasm_len','_dynlex_web_get_output_wasm_base64','_dynlex_web_get_output_shader_spirv_base64','_dynlex_web_get_shader_reflection_json','_dynlex_web_get_compiler_log_json','_dynlex_web_lsp_exchange_json']"
     )
     set(DYNLEX_WEB_EXPORTED_RUNTIME_METHODS "['ccall','cwrap','UTF8ToString']")
-    file(GLOB_RECURSE DYNLEX_WEB_EMBEDDED_LIBRARY_FILES
-        CONFIGURE_DEPENDS
-        LIST_DIRECTORIES false
-        "${CMAKE_SOURCE_DIR}/lib/*"
+    include(cmake/EmbeddedDirectory.cmake)
+    dynlex_embedded_directory_dependencies(
+        "${CMAKE_SOURCE_DIR}/lib"
+        "${CMAKE_CURRENT_BINARY_DIR}/dynlex_web.embedded-files"
+        DYNLEX_WEB_EMBEDDED_LIBRARY_FILES
     )
     set_property(TARGET dynlex_web APPEND PROPERTY LINK_DEPENDS ${DYNLEX_WEB_EMBEDDED_LIBRARY_FILES})
     target_link_options(dynlex_web PRIVATE
@@ -664,6 +736,24 @@ endif()
 #
 # Install targets
 #
+if(WIN32)
+    # LLVM paths and the compiler's source/diagnostic text are UTF-8. Declare
+    # that process-wide contract so narrow CRT arguments and filesystem paths
+    # use the same encoding, independently of the machine's ANSI code page.
+    set(DYNLEX_UTF8_MANIFEST "${CMAKE_SOURCE_DIR}/metadata/windows-utf8.manifest")
+    get_property(DYNLEX_NATIVE_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(DYNLEX_NATIVE_TARGET IN LISTS DYNLEX_NATIVE_TARGETS)
+        get_target_property(DYNLEX_NATIVE_TARGET_TYPE ${DYNLEX_NATIVE_TARGET} TYPE)
+        if(DYNLEX_NATIVE_TARGET_TYPE STREQUAL "EXECUTABLE")
+            target_link_options(${DYNLEX_NATIVE_TARGET} PRIVATE
+                "LINKER:/MANIFEST:EMBED"
+                "LINKER:/MANIFESTINPUT:${DYNLEX_UTF8_MANIFEST}"
+            )
+            set_property(TARGET ${DYNLEX_NATIVE_TARGET} APPEND PROPERTY LINK_DEPENDS "${DYNLEX_UTF8_MANIFEST}")
+        endif()
+    endforeach()
+endif()
+
 if(TARGET ${PROJECT_NAME})
     install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

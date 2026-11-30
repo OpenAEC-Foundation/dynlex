@@ -3,13 +3,16 @@
 #include "codeLine.h"
 #include "compilerUtils.h"
 #include "diagnostic.h"
+#include "inferenceReadOwner.h"
 #include "lsp/fileSystem.h"
 #include "patternMatch.h"
 #include "patternTreeNode.h"
 #include "section.h"
+#include "sourceOwner.h"
 #include "syntaxConfig.h"
 #include "variableStorage.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -18,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <stack>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,6 +34,7 @@ class LLVMContext;
 class Module;
 class IRBuilderBase;
 class Value;
+class Constant;
 class GlobalVariable;
 class Function;
 class SwitchInst;
@@ -42,10 +47,63 @@ class DIScope;
 class TargetMachine;
 } // namespace llvm
 
+struct CallableFunctionMatch;
+struct InferenceContext;
+struct InferenceProductHooks;
+
+struct VariableBindingHooks;
+struct SourcePreparationHooks;
+struct SourceTransformHooks;
+
 struct ParseContext {
+	enum class InferenceReuseUse { RuntimeCall, ConstantCall, Callable, SymbolicReference };
+	struct IncrementalFunctionRequest {
+		Section *section;
+		std::vector<std::string> parameterNames;
+		InstantiationKey key;
+		std::unordered_set<std::string> requiredCompileTimeParameters;
+		std::vector<std::vector<CompileTimeValue>> observedArguments;
+		PatternDefinition *definition = nullptr;
+	};
+	struct IncrementalConstraintValue {
+		TypeConstraint constraint;
+		DataType parameterType;
+	};
+	struct IncrementalConstraintQuery {
+		enum class State { Pending, Ready, Failed, Blocked };
+		std::string identity;
+		std::string text;
+		State state = State::Pending;
+		int pass = 0;
+		std::optional<IncrementalConstraintValue> value;
+		std::unordered_set<const Section *> dependencies;
+		std::vector<Diagnostic> diagnostics;
+		bool reusable = false;
+		bool readsReused = false;
+	};
+	struct RestoredBodyReference {
+		PatternReference *reference;
+		std::unique_ptr<PatternMatch> match;
+		std::optional<std::tuple<PatternElement, int, int>> variable;
+	};
+
 	struct ShaderUniform {
 		std::string name;
 		std::uint32_t binding = 0;
+		DataType type;
+		Range range;
+	};
+	struct ShaderVertexInput {
+		std::string name;
+		std::uint32_t location = 0;
+		DataType type;
+		Range range;
+	};
+	struct ShaderInterpolant {
+		std::string name;
+		std::uint32_t location;
+		DataType type;
+		std::string interpolation;
 		Range range;
 	};
 
@@ -76,6 +134,113 @@ struct ParseContext {
 	// definition-to-reference index. Indexed pattern elements may be changed
 	// only through this transaction.
 	std::function<void(PatternDefinition &, const std::function<void()> &)> indexedPatternDefinitionMutation;
+	// Installed by native incremental builds while the frontend is being compiled.
+	std::function<std::optional<PatternMatch *>(PatternReference *, MatchOptions, MatchDependencies *)> reuseMatcherResult;
+	std::function<void(PatternReference *, MatchOptions, const PatternMatch *, const MatchDependencies *)> recordMatcherResult;
+	std::function<void(std::list<PatternReference *> &)> prepareDeferredMatcherReplay;
+	std::function<std::vector<RestoredBodyReference>(std::list<PatternReference *> &)> restoreDeferredBodyUnits;
+	std::function<bool(const Section *)> deferredBodyResolution;
+	std::function<void(Section *)> demandBodyResolution;
+	std::function<std::optional<std::vector<PatternDefinition *>>(CodeLine *)> deferredHeaderDefinitions;
+	std::function<void(PatternReference *)> restoredBodyReference;
+	std::function<void(PatternDefinition &)> demandBodiesForDefinition;
+	std::map<const void *, std::function<void(Section &)>> bodyBindingObservers;
+	void restoreBodyReference(RestoredBodyReference result);
+	std::vector<PatternDefinition *> sourceDefinitions(CodeLine *line);
+	std::function<void()> prepareSourceOutlines;
+	std::unordered_map<const Section *, RetainedSourceOwner> retainedSourceOwners;
+	bool sourceReferencesReady = false;
+	std::function<void(Section *, std::vector<PatternReference *>)> sourceOwnerReferencesPublished;
+	void publishSourceVariableReferences();
+	void materializeSourceOwnerReferences(Section *owner);
+	std::function<void(const std::vector<PatternReference *> &)> preparePrecedenceMatcherReplay;
+	std::function<std::vector<Section *>()> selectCachedBodiesForResolutionReuse;
+	std::function<std::vector<Section *>()> invalidateCachedClassifications;
+	size_t cachedBodyResolutionReferencesSkipped = 0;
+	std::function<bool(Section &)> reuseInitialVariableLikeCounts;
+	std::function<void(const std::list<Section *> &)> recordInitialVariableLikeCounts;
+	size_t variableLikeCountUnitsReused = 0;
+	// Query products survive an incomplete constraint stage. Unvisited queries
+	// remain pending; completed values and terminal errors retain their reads.
+	bool collectedConstraintQueries = false;
+	std::vector<IncrementalConstraintQuery> priorConstraintQueries;
+	std::vector<IncrementalConstraintQuery> constraintQueries;
+	// A stage query retains every selected diagnostic before display suppression.
+	std::vector<Diagnostic> *activeDiagnosticProduct = nullptr;
+	size_t constraintProbesReused = 0;
+	size_t constraintProbesRun = 0;
+	size_t constraintValuesReused = 0;
+	size_t constraintExpressionsReused = 0;
+	// Type queries can affect inference even when the trial that read them was rejected.
+	std::function<
+		void(const InferenceReadOwner &, const lsp::SourceFile &, std::string_view, const std::vector<CallableFunctionMatch> &)>
+		recordCallableLookup;
+	std::function<
+		void(const InferenceReadOwner &, const Section &, const std::optional<std::shared_ptr<const VariableStorageScope>> &)>
+		recordInferenceDependency;
+	std::function<void(
+		const InferenceReadOwner &, const Section &, const std::shared_ptr<const VariableStorageScope> &,
+		const std::vector<CompileTimeValue> &, const CompileTimeValue &
+	)>
+		recordInferenceValue;
+	// Parse cache entries contain only unresolved syntax. Restored executable
+	// expressions register references; temporary type expressions keep them local.
+	std::function<Expression *(Section *, Range, SectionType, bool)> reuseParsedExpression;
+	std::function<bool(Section *, CodeLine *, SectionType)> deferParsedLine;
+	std::vector<std::unique_ptr<BodySyntaxProduct>> sourceSyntaxProducts;
+	bool sourceSyntaxResolutionComplete = false;
+	std::function<void(CodeLine *, Expression *)> sourceExpressionPublished;
+	std::function<void(Range, SectionType, bool, const Expression *)> recordParsedExpression;
+	std::function<void(Range, SectionType)> retainParsedTemporaryExpression;
+	std::function<bool(Range, std::vector<DefinitionPatternElement> &)> reuseParsedDefinition;
+	std::function<void(Range, const std::vector<DefinitionPatternElement> &)> recordParsedDefinition;
+	// Native incremental builds may import a previously generated function body
+	// after this compilation has inferred its current types and selected calls.
+	std::function<bool(Section *, Instantiation &, llvm::Function *)> reuseGeneratedFunction;
+	std::function<bool(
+		Section *, const InstantiationKey &, Instantiation &, InferenceReuseUse, InferenceContext *,
+		const std::vector<CompileTimeValue> *
+	)>
+		reuseInferredInstantiation;
+	std::function<bool(Section *, Instantiation &, InferenceContext *)> restoreInferredBody;
+	size_t functionBodyInferencePasses = 0;
+	size_t uniqueGroupingTrialsSkipped = 0;
+	size_t inferenceFailuresReused = 0;
+	size_t sourceBodyClones = 0;
+	size_t sourceFunctionBodyClones = 0;
+	size_t sourceBodyExpressionsCloned = 0;
+	double sourceBodyCloneMilliseconds = 0;
+	size_t inferenceBodiesLoaded = 0;
+	size_t bodySourceAnchorOwnersIndexed = 0, bodySourceAnchorLinesIndexed = 0;
+	double inferenceBodyLoadMilliseconds = 0;
+	std::function<void(ParseContext &, const std::function<bool(const IncrementalFunctionRequest &)> &)>
+		runIncrementalPreinference;
+	std::function<void()> activateIncrementalReplacements;
+	std::vector<IncrementalFunctionRequest> incrementalReplacementFunctions;
+	bool reuseRootExecution = false;
+	std::function<void(Section *, const InstantiationKey &, llvm::Function *, bool)> recordGeneratedFunction;
+	std::function<bool(ParseContext &)> importReusedFunctions;
+	std::array<double, 4> frontendStageMilliseconds{};
+	std::array<double, 6> inferenceStageMilliseconds{};
+	double resolutionSetupMilliseconds = 0;
+	double resolutionDefinitionMilliseconds = 0;
+	double resolutionBodyMilliseconds = 0;
+	double resolutionPrecedenceMilliseconds = 0;
+	double resolutionRematchMilliseconds = 0;
+	double resolutionCandidateCollectionMilliseconds = 0;
+	double resolutionCandidateSortMilliseconds = 0;
+	double resolutionReplaySetupMilliseconds = 0;
+	double resolutionCandidateMatchMilliseconds = 0;
+	size_t bodyResolutionReferenceVisits = 0;
+	size_t bodyResolutionUnitsReused = 0;
+	size_t bodyResolutionUnitsDeferred = 0, bodyResolutionUnitsDemanded = 0;
+	size_t bodyResolutionReferencesRestored = 0;
+	size_t bodyResolutionMatchCacheHits = 0;
+	size_t bodyResolutionMatchComputations = 0;
+	size_t variableLikeCountReferencesScanned = 0;
+	size_t patternPrecedenceGraphEdges = 0;
+	size_t pureValueSummaryHits = 0;
+	size_t preinferredPureValuesChecked = 0;
 	// On-demand signature probes are scoped to this compilation and never committed.
 	std::set<std::tuple<PatternDefinition *, size_t, size_t>> activePatternConstraintProbes;
 	std::map<std::tuple<PatternDefinition *, size_t, size_t>, TypeConstraint> provisionalConstraintDomains;
@@ -99,6 +264,7 @@ struct ParseContext {
 		ResolvedPatternPrecedence,
 		ResolvedPatterns,
 		Validated,
+		InferredConstraints,
 		InferredTypes,
 	};
 	enum class SourceTokenKind {
@@ -124,7 +290,7 @@ struct ParseContext {
 		bool emitSPIRV = false;
 		bool noMain = false;
 		ShaderStage shaderStage = ShaderStage::Fragment;
-		int optimizationLevel = 0; // 0-3, corresponds to -O0 through -O3
+		int optimizationLevel = 2; // 0-3, corresponds to -O0 through -O3
 		OptimizationSize optimizationSize = OptimizationSize::None;
 		bool fastMath = false;
 		FloatingPointContract floatingPointContract = FloatingPointContract::Off;
@@ -157,6 +323,7 @@ struct ParseContext {
 	std::unique_ptr<llvm::TargetMachine> targetMachine;
 	std::string resolvedTargetTuneCPU;
 	llvm::Function *mainLLVMFunction{};
+	std::unordered_map<const Section *, std::string> functionSymbolIdentities;
 	llvm::BasicBlock *mainCleanupBlock{};
 	llvm::AllocaInst *mainReturnStorage{};
 	llvm::GlobalVariable *commandLineArgumentCountGlobal{};
@@ -204,17 +371,33 @@ struct ParseContext {
 	// Switches whose default block was already claimed by an `otherwise`
 	// branch; keyed by identity so scoped state restoration cannot revive it.
 	std::unordered_set<llvm::SwitchInst *> switchesWithDefaultCase;
+	// For each `if` chain, keyed by the block where code after the chain continues: the block that the
+	// last condition's false edge enters. `else if` and `else` nest their selection on that edge.
+	std::unordered_map<llvm::BasicBlock *, llvm::BasicBlock *> ifChainFalseTargets;
 	// Global variables (module-level, accessible across all DynLex files in the program)
 	std::unordered_map<std::string, llvm::GlobalVariable *> globalLLVMVariables;
-	std::unordered_map<const Expression *, llvm::Value *> dataLLVMValues;
+	// Only module constants can be shared between generated functions.
+	std::unordered_map<const Expression *, llvm::Constant *> dataLLVMValues;
+	// Constants or owning stack slots, scoped to the generated function.
+	std::unordered_map<const Expression *, llvm::Value *> localDataLLVMValues;
+	unsigned staticReferenceDepth = 0;
 	std::unordered_map<const Expression *, llvm::GlobalVariable *> staticLLVMValues;
-	// Subject values are call-site-local temporaries keyed by their inferred assignment expression.
-	std::unordered_map<const Expression *, llvm::Value *> subjectStorage;
+	// A dynamic place keeps its evaluated address across control-flow edges.
+	struct SubjectStorage {
+		llvm::Value *storage;
+		llvm::Type *storedAddressType{};
+	};
+	std::unordered_map<const Expression *, SubjectStorage> subjectStorage;
 	// Runtime storage that owns values with class-defined or recursively derived
 	// lifecycle behavior. Locals are scoped per generated function; globals are
 	// released from main after all user code has completed.
 	std::vector<ManagedStorageState> managedLocalStorage;
 	std::vector<ManagedStorageState> managedGlobalStorage;
+	// Return paths are emitted after the complete function's storage is known.
+	// A later subject assignment may still own a value from a preceding loop pass.
+	std::vector<ManagedStorageState> managedFunctionStorage;
+	llvm::BasicBlock *managedReturnBlock{};
+	llvm::Value *managedReturnStorage{};
 
 	// Libraries required for linking (collected from @intrinsic("call", ...) calls)
 	std::unordered_set<std::string> requiredLibraries;
@@ -224,10 +407,14 @@ struct ParseContext {
 
 	// Shader uniforms used by the selected stage, with explicit descriptor-set-zero bindings.
 	std::vector<ShaderUniform> shaderUniforms;
-	std::vector<std::string> shaderInterpolantNames;
+	std::vector<ShaderResourceValue> shaderResources;
+	std::vector<ShaderVertexInput> shaderVertexInputs;
+	std::vector<ShaderInterpolant> shaderInterpolants;
 
 	// imported source files by path (also prevents circular imports)
 	std::unordered_map<std::string, lsp::SourceFile *> importedFiles;
+	// Each import path points to the source selected by the compiler, including repeated imports.
+	std::vector<std::pair<Range, lsp::SourceFile *>> importDefinitions;
 	// The main source file (the one passed on the command line)
 	lsp::SourceFile *mainSourceFile{};
 	// Owns transformed/imported logical lines used throughout compilation.
@@ -253,17 +440,37 @@ struct ParseContext {
 	// this is to prevent having to search all pattern trees of every scope, or merging trees per scope.
 	PatternTreeNode *patternTrees[(int)SectionType::Count]{};
 	std::vector<std::unique_ptr<PatternFamily>> patternFamilies;
+	// Incremented when precedence families are rebuilt during pattern resolution.
+	std::uint64_t patternPrecedenceRevision = 0;
 	// variable references that don't correspond to any pattern element
 	std::unordered_map<std::string, std::list<VariableReference *>> unresolvedVariableReferences;
 	// Owns all VariableReference instances for this compilation.
 	// Other structures keep non-owning raw pointers into this arena.
 	std::vector<std::unique_ptr<VariableReference>> ownedVariableReferences;
+	// Temporary constraint matches retain absent-name lookups separately from
+	// source declarations. Selected unbound references are diagnosed by inference.
+	std::unordered_map<const VariableReference *, Section *> unboundConstraintVariableScopes;
+	std::vector<std::shared_ptr<ExpressionStorage>> restoredBodyExpressionArenas;
+	std::vector<std::unique_ptr<PatternReference>> restoredBodyPatternReferences;
 	// Explicit source captures are parsed before pattern definitions. Register
 	// their references after definition parameters have been indexed.
 	std::vector<VariableReference *> pendingExplicitVariableReferences;
+	VariableBindingHooks *variableBindingHooks = nullptr;
 	// A conversion source is usable only while its selected call storage lives.
 	// Failed trials and replaced bodies expire these entries before finalization.
-	std::unordered_set<std::string> emittedOperandGroupingWarnings;
+	std::unordered_set<std::string> emittedDiagnosticKeys;
+	bool incrementalPreinferenceActive = false;
+	std::shared_ptr<const VariableStorageScope> preinferenceDiagnosticRoot;
+	std::unordered_set<const DiagnosticPublication *> preinferencePublications;
+	std::map<std::string, std::shared_ptr<DiagnosticPublication>> inferenceDiagnosticPublications;
+	std::map<
+		std::shared_ptr<const VariableStorageScope>, std::vector<Diagnostic>,
+		std::owner_less<std::shared_ptr<const VariableStorageScope>>>
+		deferredInferenceDiagnostics;
+	size_t preinferredDiagnosticsDeferred = 0;
+	size_t deferredInferenceDiagnosticsPublished = 0;
+	size_t inferenceDiagnosticUnitsRestored = 0;
+	size_t inferenceDiagnosticRecordsRestored = 0;
 	// variable names declared as global (collected from globals: sections)
 	std::unordered_set<std::string> declaredGlobalVariables;
 	// Parse-time source token annotations for metadata syntax that is not represented as normal functions.
@@ -272,24 +479,65 @@ struct ParseContext {
 	SyntaxConfig projectSyntax;
 	std::string builtinSyntaxConfigPath;
 	std::string projectSyntaxConfigPath;
+	SourcePreparationHooks *sourcePreparationHooks = nullptr;
+	SourceTransformHooks *sourceTransformHooks = nullptr;
 	// prohibit copies
 	ParseContext(ParseContext &) = delete;
 	ParseContext();
 	~ParseContext();
 	bool hasCompleted(CompilationStage stage) const { return compilationStage >= stage; }
-	void addDiagnostic(Diagnostic diagnostic) { diagnostics.push_back(std::move(diagnostic)); }
+	void retainInferenceDiagnostic(const Diagnostic &diagnostic);
+	[[gnu::noinline]] void addDiagnostic(Diagnostic diagnostic) {
+		retainInferenceDiagnostic(diagnostic);
+		const DiagnosticEmission *emission = diagnostic.emission.get();
+		if (emission && emission->publication) {
+			if (incrementalPreinferenceActive) {
+				if (!preinferencePublications.insert(emission->publication.get()).second)
+					return;
+			} else {
+				if (emission->publication->published)
+					return;
+				if (!emission->publication->identity.empty()) {
+					auto [canonical, inserted] =
+						inferenceDiagnosticPublications.try_emplace(emission->publication->identity, emission->publication);
+					if (canonical->second->published)
+						return;
+					canonical->second->published = true;
+				}
+				emission->publication->published = true;
+			}
+		}
+		if (emission && !emission->discriminator.empty()) {
+			std::string key = std::to_string(reinterpret_cast<uintptr_t>(diagnostic.range.line)) + "|" +
+							  std::to_string(diagnostic.range.start()) + "|" + std::to_string(diagnostic.range.end()) + "|" +
+							  emission->discriminator;
+			if (!emittedDiagnosticKeys.insert(std::move(key)).second)
+				return;
+		}
+		if (emission && emission->publication && !incrementalPreinferenceActive)
+			deferredInferenceDiagnosticsPublished++;
+		diagnostics.push_back(std::move(diagnostic));
+	}
 	CodeLine *createCodeLine(
 		lsp::SourceFile *sourceFile, int sourceFileLineIndex, std::string text, std::vector<SourceSlice> sourceSlices
 	);
+	// The caller owns immutable source text for this context's lifetime.
+	CodeLine *createBorrowedSourceLine(lsp::SourceFile *sourceFile, int sourceFileLineIndex, std::string_view text);
 	void addSourceToken(Range range, SourceTokenKind kind, SectionType referencedPatternType = SectionType::Function) {
 		sourceTokenAnnotations.push_back({range, kind, referencedPatternType});
 	}
 	void printDiagnostics();
-	PatternMatch *match(PatternReference *reference, MatchOptions options = {}, MatchDependencies *dependencies = nullptr);
-	void registerShaderUniform(std::string uniformName, std::uint32_t binding, Range range);
-	void registerShaderInterpolantName(const std::string &interpolantName);
+	PatternMatch *match(
+		PatternReference *reference, MatchOptions options = {}, MatchDependencies *dependencies = nullptr,
+		bool countBodyResolution = false
+	);
+	bool registerShaderUniform(std::string uniformName, std::uint32_t binding, DataType type, Range range);
+	bool registerShaderResource(ShaderResourceValue resource, Range range);
+	void registerShaderVertexInput(std::string name, std::uint32_t location, DataType type, Range range);
+	bool registerShaderInterpolant(ShaderInterpolant interpolant);
 	VariableReference *createVariableReference(Range range, const std::string &name);
 	std::shared_ptr<ExpressionAllocationStats> expressionAllocationStats = std::make_shared<ExpressionAllocationStats>();
+	std::uint64_t expressionInferenceRevision = 0;
 	std::shared_ptr<ExpressionStorage> createExpressionStorage();
 	std::unordered_map<InstantiatedSectionBody *, std::shared_ptr<InstantiatedSectionBody>> capturedExpressionBodies;
 	void retainCapturedExpressionBody(Expression *expression);
@@ -299,6 +547,14 @@ struct ParseContext {
 		std::shared_ptr<const VariableStorageScope> storageScope = {}
 	);
 
+	InferenceProductHooks *inferenceProducts = nullptr;
+	std::shared_ptr<const GroupingProduct> rootGroupingProduct;
+	InferenceInstanceSet availableInferenceInstances;
+	std::map<std::pair<Section *, InstantiationKey>, std::shared_ptr<const VariableStorageScope>> instantiationStorageScopes;
+	std::map<std::string, std::shared_ptr<const VariableStorageScope>> logicalInstantiationScopes;
+	std::map<const VariableStorageScope *, std::string> frozenStorageIdentities;
+	std::shared_ptr<const VariableStorageScope> storageScopeForInstantiation(Section *section, const InstantiationKey &key);
+	void refineInstantiationStorageScope(Section *section, const InstantiationKey &before, const InstantiationKey &after);
 	std::map<
 		std::tuple<std::shared_ptr<const VariableStorageScope>, const Expression *, size_t>,
 		std::shared_ptr<const VariableStorageScope>>
@@ -405,8 +661,7 @@ inline void collectPatternCallBindingPairsForPath(
 	std::vector<std::pair<std::string, Expression *>> &outBindings
 ) {
 	forEachPatternCallBindingOnPath(
-		expr, definition, pathIndex,
-		[&](const std::string &parameterName, Expression *argumentExpression) {
+		expr, definition, pathIndex, [&](const std::string &parameterName, Expression *argumentExpression) {
 		outBindings.push_back({parameterName, argumentExpression});
 	}
 	);
@@ -507,8 +762,7 @@ inline ResolvedBindingLayers resolveThroughBindingLayers(
 	Expression *expression, BindingFrameStack bindingFrameStack, SelectFlexExpansionFn &&selectFlexExpansion
 ) {
 	return resolveThroughBindingLayers(
-		expression, std::move(bindingFrameStack), std::forward<SelectFlexExpansionFn>(selectFlexExpansion),
-		[](Expression *) {
+		expression, std::move(bindingFrameStack), std::forward<SelectFlexExpansionFn>(selectFlexExpansion), [](Expression *) {
 		return false;
 	}
 	);

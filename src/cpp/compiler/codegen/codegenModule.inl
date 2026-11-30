@@ -1,3 +1,5 @@
+#include "codegenStaticReferences.inl"
+
 bool initializeTargetLayout(ParseContext &context) {
 	requireCompilerInvariant(
 		!context.llvmContext && !context.llvmModule && !context.targetMachine, "target layout was initialized twice"
@@ -29,6 +31,18 @@ bool initializeTargetLayout(ParseContext &context) {
 		return false;
 	}
 	context.llvmModule->setDataLayout(context.targetMachine->createDataLayout());
+	if (!context.options.noMain && !context.options.emitSPIRV && !context.options.emitWASM) {
+		auto *integerType = llvm::Type::getInt32Ty(*context.llvmContext);
+		auto *pointerType = llvm::PointerType::get(*context.llvmContext, 0);
+		context.commandLineArgumentCountGlobal = new llvm::GlobalVariable(
+			*context.llvmModule, integerType, false, llvm::GlobalValue::InternalLinkage, llvm::ConstantInt::get(integerType, 0),
+			"dynlex.command_line_argument_count"
+		);
+		context.commandLineArgumentValuesGlobal = new llvm::GlobalVariable(
+			*context.llvmModule, pointerType, false, llvm::GlobalValue::InternalLinkage,
+			llvm::Constant::getNullValue(pointerType), "dynlex.command_line_argument_values"
+		);
+	}
 	return true;
 }
 
@@ -72,14 +86,38 @@ static llvm::OptimizationLevel optimizationLevel(const ParseContext::Options &op
 	crashCompilerBug("invalid IR optimization level");
 }
 
-bool generateCode(ParseContext &context, const std::function<bool(ParseContext &)> &nativeEmitter) {
-#ifdef DYNLEX_WEB
-	(void)nativeEmitter;
-#endif
+void optimizeLLVMModule(ParseContext &context, llvm::Module &module, bool prepareThinLTO) {
+	llvm::LoopAnalysisManager lam;
+	llvm::FunctionAnalysisManager fam;
+	llvm::CGSCCAnalysisManager cgam;
+	llvm::ModuleAnalysisManager mam;
+
+	llvm::PipelineTuningOptions pipelineTuningOptions;
+	if (context.options.loopVectorization)
+		pipelineTuningOptions.LoopVectorization = *context.options.loopVectorization;
+	if (context.options.slpVectorization)
+		pipelineTuningOptions.SLPVectorization = *context.options.slpVectorization;
+	if (context.options.loopUnrolling)
+		pipelineTuningOptions.LoopUnrolling = *context.options.loopUnrolling;
+	llvm::PassBuilder pb(context.targetMachine.get(), pipelineTuningOptions);
+	pb.registerModuleAnalyses(mam);
+	pb.registerCGSCCAnalyses(cgam);
+	pb.registerFunctionAnalyses(fam);
+	pb.registerLoopAnalyses(lam);
+	pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+	llvm::OptimizationLevel level = optimizationLevel(context.options);
+	llvm::ModulePassManager mpm =
+		prepareThinLTO ? pb.buildThinLTOPreLinkDefaultPipeline(level) : pb.buildPerModuleDefaultPipeline(level);
+	mpm.run(module, mam);
+}
+
+bool generateCode(ParseContext &context, const std::function<bool(ParseContext &)> &outputEmitter) {
 	requireCompilerInvariant(
 		context.llvmContext && context.llvmModule && !context.llvmBuilder,
 		"code generation requires one initialized target layout"
 	);
+	initializeSectionSymbolIdentities(context);
 	context.llvmBuilder = new llvm::IRBuilder<>(*context.llvmContext);
 
 	auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);
@@ -107,16 +145,6 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 	// No first pass — non-flex functions are generated on-demand via monomorphization.
 	const bool generatesMain = !context.options.noMain;
 	const bool supportsCommandLineArguments = generatesMain && !context.options.emitSPIRV && !context.options.emitWASM;
-	if (supportsCommandLineArguments) {
-		context.commandLineArgumentCountGlobal = new llvm::GlobalVariable(
-			*context.llvmModule, builder.getInt32Ty(), false, llvm::GlobalValue::InternalLinkage, builder.getInt32(0),
-			"dynlex.command_line_argument_count"
-		);
-		context.commandLineArgumentValuesGlobal = new llvm::GlobalVariable(
-			*context.llvmModule, builder.getPtrTy(), false, llvm::GlobalValue::InternalLinkage,
-			llvm::Constant::getNullValue(builder.getPtrTy()), "dynlex.command_line_argument_values"
-		);
-	}
 
 	// In SPIR-V mode, declare shader I/O globals before generating code.
 	llvm::GlobalVariable *shaderInputGlobal = nullptr;
@@ -127,13 +155,15 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 		llvm::Type *vec4Ty = llvm::FixedVectorType::get(builder.getFloatTy(), 4);
 		bool isVertex = context.options.shaderStage == ParseContext::ShaderStage::Vertex;
 
-		// Input global (address space 7 = SPIR-V Input storage class)
-		std::string inputName = isVertex ? "in_Position" : "gl_FragCoord";
-		shaderInputGlobal = new llvm::GlobalVariable(
-			*context.llvmModule, vec4Ty, false, llvm::GlobalValue::ExternalLinkage, nullptr, inputName, nullptr,
-			llvm::GlobalValue::NotThreadLocal, spirvInputAddressSpace
-		);
-		shaderInputGlobal->setInitializer(llvm::Constant::getNullValue(vec4Ty));
+		// Vertex inputs are declared when their typed intrinsic is used. A vertex
+		// shader is not required to consume a conventional position at location zero.
+		if (!isVertex) {
+			shaderInputGlobal = new llvm::GlobalVariable(
+				*context.llvmModule, vec4Ty, false, llvm::GlobalValue::ExternalLinkage, nullptr, "gl_FragCoord", nullptr,
+				llvm::GlobalValue::NotThreadLocal, spirvInputAddressSpace
+			);
+			shaderInputGlobal->setInitializer(llvm::Constant::getNullValue(vec4Ty));
+		}
 
 		// Output global (address space 8 = SPIR-V Output storage class)
 		std::string outputName = isVertex ? "gl_Position" : "gl_FragColor";
@@ -190,11 +220,11 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 		context.currentDebugScope = mainSP;
 	}
 
-	if (mainFunc) {
+	if (mainFunc && !context.reuseRootExecution) {
 		llvm::BasicBlock *entry = llvm::BasicBlock::Create(*context.llvmContext, "entry", mainFunc);
 		builder.SetInsertPoint(entry);
 	}
-	if (supportsCommandLineArguments) {
+	if (supportsCommandLineArguments && !context.reuseRootExecution) {
 		auto argument = mainFunc->arg_begin();
 		llvm::Value *rawArgumentCount = &*argument++;
 		llvm::Value *rawArgumentValues = &*argument;
@@ -210,8 +240,8 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 		builder.CreateStore(userArgumentCount, context.commandLineArgumentCountGlobal);
 		builder.CreateStore(userArgumentValues, context.commandLineArgumentValuesGlobal);
 	}
-	if (mainFunc) {
-		context.mainLLVMFunction = mainFunc;
+	context.mainLLVMFunction = mainFunc;
+	if (mainFunc && !context.reuseRootExecution) {
 		context.mainCleanupBlock = llvm::BasicBlock::Create(*context.llvmContext, "main.cleanup", mainFunc);
 		if (!context.options.emitSPIRV)
 			context.mainReturnStorage = builder.CreateAlloca(builder.getInt32Ty(), nullptr, "main.return");
@@ -222,8 +252,25 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 
 	if (!generateExposedFunctions(context, context.mainSection))
 		return false;
+	for (const auto &request : context.incrementalReplacementFunctions) {
+		Section *section = request.section;
+		auto instantiation = section->instantiations.find(request.key);
+		requireCompilerInvariant(
+			instantiation != section->instantiations.end(), "incremental replacement lost its inferred instantiation"
+		);
+		std::vector<std::pair<std::string, Expression *>> bindings;
+		std::vector<llvm::Value *> arguments;
+		for (const std::string &name : request.parameterNames) {
+			bindings.emplace_back(name, nullptr);
+		}
+		arguments.assign(
+			collectRuntimeParameterIndices(instantiation->second, bindings).size(), llvm::UndefValue::get(builder.getPtrTy())
+		);
+		if (!generateSpecializedFunction(context, section, bindings, instantiation->second, arguments))
+			return false;
+	}
 
-	if (mainFunc) {
+	if (mainFunc && !context.reuseRootExecution) {
 		if (!builder.GetInsertBlock()->hasTerminator()) {
 			if (!context.options.emitSPIRV)
 				builder.CreateStore(builder.getInt32(0), context.mainReturnStorage);
@@ -252,10 +299,13 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 			context.llvmModule->getOrInsertNamedMetadata("spirv.ExecutionMode")->addOperand(execModeNode);
 		}
 	}
-
-	// Finalize debug info before verification
+	// Complete current metadata graphs before LLVM maps cached graphs into them.
 	if (context.diBuilder)
 		context.diBuilder->finalize();
+	if (context.importReusedFunctions && !context.importReusedFunctions(context))
+		return false;
+	sortDebugTypeProducts(*context.llvmModule);
+	stabilizeStaticReferenceIdentities(*context.llvmModule);
 	applyTargetFunctionAttributes(context);
 
 	// Verify
@@ -265,41 +315,25 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 		llvm::errs() << "\n=== Invalid LLVM IR (for debugging) ===\n";
 		context.llvmModule->print(llvm::errs(), nullptr);
 		llvm::errs() << "=== End Invalid LLVM IR ===\n\n";
-		context.addDiagnostic(Diagnostic(context, Diagnostic::Level::Error, "llvm verification failed", Range(), "error", error)
+		context.addDiagnostic(
+			Diagnostic(context, Diagnostic::Level::Error, "llvm verification failed", Range(), "error", error)
 		);
 		return false;
 	}
 
-	// Optimization passes
-	if (context.options.optimizationLevel > 0) {
-		llvm::LoopAnalysisManager lam;
-		llvm::FunctionAnalysisManager fam;
-		llvm::CGSCCAnalysisManager cgam;
-		llvm::ModuleAnalysisManager mam;
-
-		llvm::PipelineTuningOptions pipelineTuningOptions;
-		if (context.options.loopVectorization)
-			pipelineTuningOptions.LoopVectorization = *context.options.loopVectorization;
-		if (context.options.slpVectorization)
-			pipelineTuningOptions.SLPVectorization = *context.options.slpVectorization;
-		if (context.options.loopUnrolling)
-			pipelineTuningOptions.LoopUnrolling = *context.options.loopUnrolling;
-		llvm::PassBuilder pb(context.targetMachine.get(), pipelineTuningOptions);
-		pb.registerModuleAnalyses(mam);
-		pb.registerCGSCCAnalyses(cgam);
-		pb.registerFunctionAnalyses(fam);
-		pb.registerLoopAnalyses(lam);
-		pb.crossRegisterProxies(lam, fam, cgam, mam);
-
-		llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(optimizationLevel(context.options));
-		mpm.run(*context.llvmModule, mam);
-	}
+	// The incremental output producer owns optimization and lowering.
+	if (outputEmitter)
+		return outputEmitter(context);
+	// Match the incremental IR producer's input order for whole-module outputs.
+	if (context.options.emitLLVM || context.options.emitObject || context.options.emitWASM)
+		sortModuleSymbols(*context.llvmModule);
+	if (context.options.emitWASM)
+		return emitWASMModule(context);
+	if (context.options.optimizationLevel > 0)
+		optimizeLLVMModule(context, *context.llvmModule);
 
 	if (context.options.emitSPIRV) {
 		if (!emitSPIRVModule(context))
-			return false;
-	} else if (context.options.emitWASM) {
-		if (!emitWASMModule(context))
 			return false;
 #ifdef DYNLEX_WEB
 	} else {
@@ -307,23 +341,12 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 	}
 #else
 	} else if (context.options.emitLLVM) {
-		std::string outputPath = context.options.outputPath;
-		if (outputPath.empty())
-			outputPath = context.options.inputPath + ".ll";
-		std::error_code ec;
-		llvm::raw_fd_ostream out(outputPath, ec);
-		if (ec) {
-			context.addDiagnostic(
-				Diagnostic(context, Diagnostic::Level::Error, "failed to open output file", Range(), "error", ec.message())
-			);
-			return false;
-		}
-		context.llvmModule->print(out, nullptr);
+		return writeLLVMOutput(context, renderLLVMOutput(*context.llvmModule));
 	} else if (context.options.emitObject) {
 		if (!emitNativeObject(context))
 			return false;
 	} else {
-		if (!(nativeEmitter ? nativeEmitter(context) : emitNativeExecutable(context)))
+		if (!emitNativeExecutable(context))
 			return false;
 	}
 #endif

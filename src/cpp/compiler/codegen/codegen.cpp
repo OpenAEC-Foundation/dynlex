@@ -6,19 +6,26 @@
 #include "compileTimeValue.h"
 #include "compiler.h"
 #include "compilerUtils.h"
+#include "debugScope.h"
+#include "debugTypeProducts.h"
 #include "executionTrace.h"
 #include "expression.h"
+#include "functionCodegenScope.h"
 #include "intrinsicInfo.h"
+#include "llvmOutput.h"
 #include "native.h"
 #include "nativeScalarABI.h"
 #include "numberScopeRules.h"
 #include "patternDefinition.h"
 #include "patternReference.h"
+#include "runtimeConstantCall.h"
 #include "sectionFlexBody.h"
+#include "sectionIdentity.h"
 #include "spirv.h"
 #include "type.h"
 #include "variable.h"
 #include "wasm.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -27,6 +34,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
@@ -36,6 +44,8 @@
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+
+#include "codegenFunctionIdentities.inl"
 
 static std::vector<size_t> collectRuntimeParameterIndices(
 	const Instantiation &instantiation, const std::vector<std::pair<std::string, Expression *>> &paramBindings
@@ -51,56 +61,6 @@ static std::vector<size_t> collectRuntimeParameterIndices(
 		runtimeIndices.push_back(i);
 	}
 	return runtimeIndices;
-}
-
-static std::string encodeLLVMNameComponent(std::string_view value) {
-	static constexpr char hexadecimalDigits[] = "0123456789abcdef";
-	std::string encoded;
-	for (unsigned char character : value) {
-		if (std::isalnum(character)) {
-			encoded += static_cast<char>(character);
-			continue;
-		}
-		encoded += '_';
-		encoded += hexadecimalDigits[character >> 4];
-		encoded += hexadecimalDigits[character & 0x0f];
-		encoded += '_';
-	}
-	return encoded;
-}
-
-static std::string encodeInstantiationKeyForFunctionName(const InstantiationKey &instantiationKey) {
-	std::string suffix;
-	for (const auto &[name, value] : instantiationKey.compileTimeParameters) {
-		suffix += "_ct_" + encodeLLVMNameComponent(name) + "_";
-		if (const auto *integer = std::get_if<std::int64_t>(&value))
-			suffix += "i" + encodeLLVMNameComponent(std::to_string(*integer));
-		else if (const auto *integer = std::get_if<std::uint64_t>(&value))
-			suffix += "u" + encodeLLVMNameComponent(std::to_string(*integer));
-		else if (std::holds_alternative<MinimumSignedIntegerMagnitude>(value))
-			suffix += "i_minimum_magnitude";
-		else if (const auto *number = std::get_if<double>(&value))
-			suffix += std::to_string(std::bit_cast<uint64_t>(*number));
-		else if (const auto *text = std::get_if<std::string>(&value))
-			suffix += std::to_string(text->size()) + "_" + encodeLLVMNameComponent(*text);
-		else if (const auto *boolean = std::get_if<bool>(&value))
-			suffix += *boolean ? "true" : "false";
-		else if (const auto *typeRef = std::get_if<TypeReferenceValue>(&value))
-			suffix += encodeLLVMNameComponent(typeRef->type.toString());
-		else if (const auto *constraint = std::get_if<TypeConstraint>(&value))
-			suffix += encodeLLVMNameComponent(constraint->toInternalString());
-		else if (const auto *pointer = std::get_if<CompileTimePointer>(&value))
-			suffix += "ptr" + std::to_string(pointer->address);
-		else if (const auto *function = std::get_if<CompileTimeFunction>(&value)) {
-			const Range &range = function->definition->range;
-			suffix += "fn" + std::to_string(range.line->mergedLineIndex) + "_" + std::to_string(range.start()) + "_" +
-					  std::to_string(function->pathIndex);
-			for (const DataType &type : function->instantiation->argumentTypes)
-				suffix += "_" + encodeLLVMNameComponent(type.toString());
-		} else
-			suffix += "unknown";
-	}
-	return suffix;
 }
 
 namespace {
@@ -176,7 +136,6 @@ llvm::Function *generateSpecializedFunction(
 	requireCompilerInvariant(!activeInst.inferring, "in-progress function instantiation reached codegen");
 	requireCompilerInvariant(!activeInst.needsReinfer, "unfinished function instantiation reached codegen");
 	requireCompilerInvariant(activeInst.returnType.isDeduced(), "function without a deduced return type reached codegen");
-	requireCompilerInvariant(activeInst.body != nullptr, "function without an inferred body reached codegen");
 	std::vector<size_t> runtimeParameterIndices = collectRuntimeParameterIndices(activeInst, paramBindings);
 	std::vector<std::string> runtimeParameterNames;
 	runtimeParameterNames.reserve(runtimeParameterIndices.size());
@@ -193,11 +152,11 @@ llvm::Function *generateSpecializedFunction(
 	llvm::FunctionType *funcType = llvm::FunctionType::get(returnType, paramTypes, false);
 
 	// Name includes type signature for uniqueness
-	std::string funcName = getPatternFunctionName(section);
+	std::string funcName = getPatternName(section);
 	for (const DataType &t : argTypes) {
 		funcName += "_" + encodeLLVMNameComponent(t.toString());
 	}
-	funcName += encodeInstantiationKeyForFunctionName(instantiationKey);
+	funcName += encodeInstantiationKeyForFunctionName(context, instantiationKey);
 	if (std::ranges::any_of(parameterAddressSpaces, [](unsigned addressSpace) {
 		return addressSpace != 0;
 	})) {
@@ -206,8 +165,16 @@ llvm::Function *generateSpecializedFunction(
 			funcName += "_" + std::to_string(addressSpace);
 	}
 
+	appendInternalFunctionIdentity(context, section, argTypes, funcName);
 	llvm::Function *func = llvm::Function::Create(funcType, llvm::Function::InternalLinkage, funcName, context.llvmModule);
 	activeInst.llvmFunctionsByParameterAddressSpaces.emplace(std::move(parameterAddressSpaces), func);
+	if (context.recordGeneratedFunction)
+		context.recordGeneratedFunction(section, instantiationKey, func, false);
+	if (context.reuseGeneratedFunction && context.reuseGeneratedFunction(section, activeInst, func)) {
+		func->setLinkage(llvm::GlobalValue::ExternalLinkage);
+		return func;
+	}
+	requireCompilerInvariant(activeInst.bodyInferred, "function codegen has no typed executable body");
 
 	size_t argIdx = 0;
 	for (auto &arg : func->args()) {
@@ -233,35 +200,11 @@ llvm::Function *generateSpecializedFunction(
 
 	llvm::BasicBlock *entry = llvm::BasicBlock::Create(*context.llvmContext, "entry", func);
 
-	// Save all codegen state
-	llvm::BasicBlock *savedBlock = builder.GetInsertBlock();
-	llvm::BasicBlock::iterator savedPoint = builder.GetInsertPoint();
-	llvm::DebugLoc savedDebugLoc = builder.getCurrentDebugLocation();
-	auto savedCodegenParameterBindings = context.codegenParameterBindings;
-	auto savedCodegenParameterDefinitions = context.codegenParameterDefinitions;
-	// Another storage ABI can recursively generate this same inferred body.
-	// Its local addresses and subjects belong to its own LLVM function.
-	auto savedVariableStorage = context.variableStorage;
-	auto savedSubjectStorage = std::move(context.subjectStorage);
-	context.subjectStorage.clear();
-	llvm::Value *savedManagedLifecycleValueBinding = context.managedLifecycleValueBinding;
-	const Instantiation *savedCodegenInstantiation = context.currentCodegenInstantiation;
-	BindingFrameStack savedFlexBindingFrames = context.flexBindingFrames;
-	std::vector<ParseContext::ManagedStorageState> savedManagedLocalStorage = std::move(context.managedLocalStorage);
-	context.managedLocalStorage.clear();
-	// Function bodies must not see caller-side flex bindings or blame their
-	// diagnostics on the caller's flex expansion.
-	context.flexBindingFrames = makeBindingFrameStack(BindingFrame{});
-	std::vector<Range> savedFlexCallSiteRanges = std::move(context.flexCallSiteRangeStack);
-	context.flexCallSiteRangeStack.clear();
-
+	FunctionCodegenScope functionScope(context, savedDebugScope);
 	builder.SetInsertPoint(entry);
 	builder.SetCurrentDebugLocation({});
 
 	// Set up parameter bindings by declaration identity.
-	context.codegenParameterBindings.clear();
-	context.codegenParameterDefinitions.clear();
-	context.managedLifecycleValueBinding = nullptr;
 	requireCompilerInvariant(activeInst.argumentTypes == argTypes, "Codegen argTypes diverged from instantiation signature");
 	std::vector<VariableReference *> parameterDefinitions(paramBindings.size());
 	for (size_t parameterIndex = 0; parameterIndex < paramBindings.size(); parameterIndex++) {
@@ -318,27 +261,12 @@ llvm::Function *generateSpecializedFunction(
 
 	// Add implicit void return if the function returns void
 	if (bodySucceeded && activeInst.returnType.kind == DataType::Kind::Void && !builder.GetInsertBlock()->hasTerminator()) {
-		bodySucceeded = releaseManagedStorageForReturn(context);
-		if (bodySucceeded)
-			builder.CreateRetVoid();
+		bodySucceeded = emitManagedFunctionReturn(context);
 	}
 
 	// Restore all codegen state
-	context.flexBindingFrames = savedFlexBindingFrames;
-	context.flexCallSiteRangeStack = std::move(savedFlexCallSiteRanges);
-	context.codegenParameterBindings = std::move(savedCodegenParameterBindings);
-	context.codegenParameterDefinitions = std::move(savedCodegenParameterDefinitions);
-	context.variableStorage = std::move(savedVariableStorage);
-	context.subjectStorage = std::move(savedSubjectStorage);
-	context.managedLifecycleValueBinding = savedManagedLifecycleValueBinding;
-	context.currentCodegenInstantiation = savedCodegenInstantiation;
-	context.currentDebugScope = savedDebugScope;
-	context.managedLocalStorage = std::move(savedManagedLocalStorage);
-
-	if (savedBlock) {
-		builder.SetInsertPoint(savedBlock, savedPoint);
-		builder.SetCurrentDebugLocation(savedDebugLoc);
-	}
+	if (bodySucceeded)
+		bodySucceeded = finalizeManagedFunctionReturn(context);
 	return bodySucceeded ? func : nullptr;
 }
 
@@ -403,6 +331,16 @@ static void finalizeFlexBodySectionControlFlow(ParseContext &context, ParseConte
 		if (!builder.GetInsertBlock()->hasTerminator() && builder.GetInsertBlock() != frame.exitBlock) {
 			llvm::BasicBlock *target = frame.branchBackBlock ? frame.branchBackBlock : frame.exitBlock;
 			builder.CreateBr(target);
+		}
+		// `else if` merge blocks only forward to the chain exit; drop the ones no branch reaches.
+		for (llvm::BasicBlock *forward = frame.branchBackBlock;
+			 forward && forward != frame.exitBlock && llvm::pred_empty(forward);) {
+			llvm::BasicBlock *next = forward->getSingleSuccessor();
+			requireCompilerInvariant(
+				next && forward->size() == 1, "unreachable section branch-back block is not a forwarding block"
+			);
+			forward->eraseFromParent();
+			forward = next;
 		}
 		if (llvm::pred_empty(frame.exitBlock)) {
 			requireCompilerInvariant(frame.exitBlock->empty(), "unreachable section exit block contains instructions");
@@ -470,6 +408,8 @@ bool emitSectionFlexCallerBody(
 #include "codegenLiteralValues.inl"
 
 // Generate code for an expression
+#include "dataValueCodegen.inl"
+
 CodegenResult generateExpressionCode(ParseContext &context, Expression *expr) {
 	if (!expr)
 		return nullptr;
@@ -490,22 +430,13 @@ CodegenResult generateExpressionCode(ParseContext &context, Expression *expr) {
 				!minimumMagnitude || minimumMagnitude->identity != nullptr,
 				"minimum integer magnitude reached literal codegen without an identity"
 			);
-			std::uint64_t magnitude = minimumMagnitude ? std::uint64_t{1} << 63
-									  : std::holds_alternative<std::uint64_t>(*number)
-										  ? std::get<std::uint64_t>(*number)
-										  : static_cast<std::uint64_t>(std::get<std::int64_t>(*number));
+			CompileTimeValue value = numericLiteralCompileTimeValue(*number);
 			// A number rule can make an integer literal floating-point; inference proved the value exact.
 			if (numType.kind == DataType::Kind::Float)
-				return llvm::ConstantFP::get(llvmType, static_cast<double>(magnitude));
+				return llvm::ConstantFP::get(llvmType, *getCompileTimeNumericValue(value));
 			requireCompilerInvariant(numType.isInteger(), "integer literal has a non-integer finalized type");
 			unsigned bitWidth = static_cast<unsigned>(numType.numericSize * 8);
-			requireCompilerInvariant(bitWidth > 0 && bitWidth <= 64, "integer literal has an unsupported finalized width");
-			unsigned valueBits = numType.kind == DataType::Kind::Int && !minimumMagnitude ? bitWidth - 1 : bitWidth;
-			requireCompilerInvariant(
-				valueBits >= 64 || magnitude < (std::uint64_t{1} << valueBits),
-				"integer literal does not fit its finalized integer type"
-			);
-			return llvm::ConstantInt::get(llvmType, magnitude, false);
+			return llvm::ConstantInt::get(llvmType, *getCompileTimeIntegerBits(value, bitWidth));
 		}
 		if (auto *strVal = std::get_if<std::string>(&expr->literalValue)) {
 			return generateStringConstant(context, *strVal);
@@ -551,11 +482,30 @@ CodegenResult generateExpressionCode(ParseContext &context, Expression *expr) {
 		Variable *dataVariable = expr->range.section()->findVariable(expr->variable);
 		if (dataVariable && dataVariable->dataInitializer) {
 			Expression *initializer = dataVariable->dataInitializer;
-			if (context.currentInstantiatedSectionBody) {
-				if (Expression *clone = context.currentInstantiatedSectionBody->findCloneOf(initializer))
-					initializer = clone;
+			if (dataVariable->isGlobal) {
+				if (auto constant = context.dataLLVMValues.find(initializer); constant != context.dataLLVMValues.end())
+					return constant->second;
+				if (context.staticReferenceDepth || !context.mainLLVMFunction)
+					return generateExpressionCode(context, initializer);
+				return loadGlobalDataValue(context, dataVariable, finalizedExpressionType(context, expr), true);
 			}
-			return generateExpressionCode(context, initializer);
+			// Resolve the declaration's storage owner, not the reader's body:
+			// replacements can read original main data from a cloned expression.
+			// Instance-local declarations instead require their inferred clone.
+			if (variableStorageKey(expr).scope) {
+				Expression *instantiatedInitializer = nullptr;
+				for (auto *scope = expr->owningSectionBody; scope && !instantiatedInitializer; scope = scope->parentBody)
+					instantiatedInitializer = scope->findCloneOf(initializer);
+				requireCompilerInvariant(
+					instantiatedInitializer, "local data read has no inferred declaration in its lexical scope"
+				);
+				initializer = instantiatedInitializer;
+			}
+			if (!context.localDataLLVMValues.contains(initializer)) {
+				if (!generateExpressionCode(context, initializer))
+					return CodegenResult::failure();
+			}
+			return loadLocalDataValue(context, initializer, true);
 		}
 
 		// Determine this variable's type for loading
@@ -570,9 +520,8 @@ CodegenResult generateExpressionCode(ParseContext &context, Expression *expr) {
 			return generateCompileTimeRuntimeValue(context, valueIt->second, varType);
 		}
 
-		llvm::Type *loadType = getLLVMType(context, varType);
 		auto loadOwnedValue = [&](llvm::Value *address, const std::string &valueName) -> CodegenResult {
-			llvm::Value *value = builder.CreateAlignedLoad(loadType, address, getLLVMABIAlignment(context, varType), valueName);
+			llvm::Value *value = loadLLVMValue(context, varType, address, valueName);
 			if (typeHasManagedLifecycle(varType) && !retainManagedValue(context, varType, value))
 				return CodegenResult::failure();
 			return value;
@@ -607,10 +556,19 @@ CodegenResult generateExpressionCode(ParseContext &context, Expression *expr) {
 
 		Section *matchedSection = matchedDef->section;
 		requireCompilerInvariant(matchedSection != nullptr, "Selected overload has no section");
-		if (matchedSection->dataSection) {
-			if (auto cached = context.dataLLVMValues.find(expr); cached != context.dataLLVMValues.end())
-				return cached->second;
+		if (matchedSection->dataSection && expr->dataDeclaration) {
+			Variable *variable = expr->dataDeclaration->range.section()->findVariable(expr->dataDeclaration->variable);
+			requireCompilerInvariant(variable, "data declaration has no variable during codegen");
+			if (variable->isGlobal) {
+				if (auto constant = context.dataLLVMValues.find(expr); constant != context.dataLLVMValues.end())
+					return constant->second;
+			} else if (context.localDataLLVMValues.contains(expr)) {
+				return loadLocalDataValue(context, expr, false);
+			}
 		}
+
+		const DataInstructionSnapshot dataInstructions =
+			expr->dataDeclaration ? currentDataInstructions(context) : DataInstructionSnapshot{};
 
 		// Non-flex class type references are compile-time only — no runtime code.
 		// Flex class sections (primitive type definitions) fall through to flex expansion.
@@ -720,17 +678,20 @@ CodegenResult generateExpressionCode(ParseContext &context, Expression *expr) {
 			context.currentSwitchExitBlock = savedSwitchExitBlock;
 			if (!succeeded)
 				return CodegenResult::failure();
-			if (matchedSection->dataSection)
-				context.dataLLVMValues[expr] = result;
+			if (matchedSection->dataSection && expr->dataDeclaration) {
+				Variable *variable = expr->dataDeclaration->range.section()->findVariable(expr->dataDeclaration->variable);
+				bool stored = variable->isGlobal ? storeGlobalDataValue(context, expr, variable, result, dataInstructions)
+												 : storeLocalDataValue(context, expr, result);
+				if (!stored)
+					return CodegenResult::failure();
+			}
 			return result;
 		}
 
 		// Pure calls with constant operands can materialize their inferred result.
 		Instantiation *inst = expr->selectedInstantiation;
 		requireCompilerInvariant(inst != nullptr, "non-flex call reached codegen without its selected instantiation");
-		CompileTimeValue knownResult = inst->purity == InstantiationPurity::Pure
-										   ? resolveStoredCompileTimeValue(expr, context.flexBindingFrames)
-										   : CompileTimeValue{};
+		CompileTimeValue knownResult = runtimeConstantCallValue(expr, context.flexBindingFrames);
 		if (inst->returnType.isMetaType()) {
 			if (isCompileTimeKnown(knownResult))
 				return nullptr;
@@ -938,10 +899,8 @@ bool generateSectionCode(ParseContext &context, Section *section, InstantiatedSe
 				auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);
 				// Use a DILexicalBlockFile scope when the code line's source file
 				// differs from the current scope's file (e.g., imported code in main)
-				llvm::DIScope *scope = context.currentDebugScope;
 				llvm::DIFile *lineFile = getOrCreateDIFile(context, line->sourceFile);
-				if (lineFile && lineFile != scope->getFile())
-					scope = context.diBuilder->createLexicalBlockFile(scope, lineFile);
+				llvm::DIScope *scope = debugScopeForFile(context, lineFile);
 				builder.SetCurrentDebugLocation(
 					llvm::DILocation::get(*context.llvmContext, line->sourceFileLineIndex + 1, 0, scope)
 				);

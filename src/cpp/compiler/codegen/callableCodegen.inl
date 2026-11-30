@@ -1,5 +1,5 @@
 static std::string buildCallableFunctionName(PatternDefinition *definition, const std::vector<DataType> &argumentTypes) {
-	std::string name = getPatternFunctionName(definition->section) + "_callable";
+	std::string name = getPatternName(definition->section) + "_callable";
 	for (const DataType &type : argumentTypes)
 		name += "_" + encodeLLVMNameComponent(type.toString());
 	return name;
@@ -54,11 +54,20 @@ bool ensureCallableFunctionGenerated(
 	llvm::GlobalValue::LinkageTypes linkage = (requireExternalLinkage || section->isExposed)
 												  ? llvm::GlobalValue::ExternalLinkage
 												  : llvm::GlobalValue::InternalLinkage;
+	if (linkage == llvm::GlobalValue::InternalLinkage)
+		appendInternalFunctionIdentity(context, section, argumentTypes, callableName);
 	llvm::Function *callableFunction = llvm::Function::Create(callableType, linkage, callableName, context.llvmModule);
 	instantiationPointer->llvmCallableFunction = callableFunction;
 	applyNativeScalarABI(
 		*callableFunction, context.llvmModule->getTargetTriple(), instantiationPointer->returnType, argumentTypes
 	);
+	if (context.recordGeneratedFunction)
+		context.recordGeneratedFunction(section, InstantiationKey{argumentTypes, {}}, callableFunction, true);
+	if (context.reuseGeneratedFunction && context.reuseGeneratedFunction(section, *instantiationPointer, callableFunction)) {
+		callableFunction->setLinkage(llvm::GlobalValue::ExternalLinkage);
+		generatedFunction = callableFunction;
+		return true;
+	}
 
 	size_t argumentIndex = 0;
 	for (llvm::Argument &argument : callableFunction->args())
@@ -70,6 +79,12 @@ bool ensureCallableFunctionGenerated(
 	llvm::DebugLoc savedDebugLocation = builder.getCurrentDebugLocation();
 	std::vector<ParseContext::ManagedStorageState> savedManagedStorage = std::move(context.managedLocalStorage);
 	context.managedLocalStorage.clear();
+	auto savedFunctionStorage = std::move(context.managedFunctionStorage);
+	auto savedReturnBlock = context.managedReturnBlock;
+	auto savedReturnStorage = context.managedReturnStorage;
+	context.managedFunctionStorage.clear();
+	context.managedReturnBlock = nullptr;
+	context.managedReturnStorage = nullptr;
 	builder.SetInsertPoint(entry);
 	builder.SetCurrentDebugLocation({});
 
@@ -118,6 +133,9 @@ bool ensureCallableFunctionGenerated(
 	if (succeeded)
 		requireCompilerInvariant(context.managedLocalStorage.empty(), "callable wrapper left managed storage unclosed");
 	context.managedLocalStorage = std::move(savedManagedStorage);
+	context.managedFunctionStorage = std::move(savedFunctionStorage);
+	context.managedReturnBlock = savedReturnBlock;
+	context.managedReturnStorage = savedReturnStorage;
 
 	if (savedBlock) {
 		builder.SetInsertPoint(savedBlock, savedPoint);

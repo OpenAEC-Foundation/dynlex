@@ -1,8 +1,12 @@
 #include "syntaxConfig.h"
+#include "builtinSyntaxConfig.h"
 #include "compiler.h"
+#include "compilerInstallation.h"
 #include "parseContext.h"
 #include "pathUtils.h"
 #include "section/parseUtils.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/BLAKE3.h"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -35,6 +39,21 @@ struct ConfigNode {
 	ConfigNode *parent{};
 	std::vector<std::unique_ptr<ConfigNode>> children;
 };
+
+void appendStructuralConfig(const ConfigNode &node, std::string &identity) {
+	auto append = [&](std::string_view value) {
+		identity += std::to_string(value.size()) + ':';
+		identity.append(value);
+	};
+	append(node.key);
+	identity += node.value ? '1' : '0';
+	if (node.value)
+		append(*node.value);
+	for (const auto &child : node.children) {
+		appendStructuralConfig(*child, identity);
+	}
+	identity += ';';
+}
 
 std::string trim(std::string_view text) {
 	size_t start = 0;
@@ -531,7 +550,7 @@ bool applySyntaxNode(ParseContext &context, std::string_view path, const ConfigN
 }
 
 bool loadSyntaxConfigFile(ParseContext &context, const std::string &path, SyntaxConfig &config) {
-	lsp::SourceFile *file = context.fileSystem->getFile(path);
+	lsp::SourceFile *file = context.fileSystem->getFile(path, lsp::FileReadPurpose::SyntaxConfiguration);
 	if (!file)
 		return true;
 
@@ -556,6 +575,18 @@ bool loadSyntaxConfigFile(ParseContext &context, const std::string &path, Syntax
 		addConfigError(context, path, shorthandNode ? shorthandNode->lineNumber : root.children[0]->lineNumber, *error);
 		return false;
 	}
+	// Cache inputs consume this identity repeatedly. Retain one digest instead
+	// of copying and hashing the full structural configuration in every unit.
+	std::string structure;
+	for (const auto &child : root.children[0]->children)
+		if (child->key != "messages")
+			appendStructuralConfig(*child, structure);
+	if (!structure.empty()) {
+		llvm::BLAKE3 hash;
+		hash.update(llvm::StringRef(config.nonMessageIdentity));
+		hash.update(llvm::StringRef(structure));
+		config.nonMessageIdentity = llvm::toHex(hash.final(), true);
+	}
 	return true;
 }
 
@@ -563,7 +594,7 @@ std::string findProjectSyntaxConfigPath(ParseContext &context, const std::string
 	std::filesystem::path current = std::filesystem::absolute(pathutil::toFilesystemPath(mainPath)).parent_path();
 	for (;;) {
 		std::filesystem::path candidate = current / "config.dl";
-		if (context.fileSystem->getFile(candidate.string()))
+		if (context.fileSystem->getFile(candidate.string(), lsp::FileReadPurpose::SyntaxConfiguration))
 			return candidate.string();
 		if (current == current.root_path())
 			break;
@@ -612,26 +643,21 @@ std::optional<std::string> definitionShorthandSyntaxError(const SyntaxConfig &co
 	return std::nullopt;
 }
 
-bool initializeSyntaxConfigs(ParseContext &context, const std::string &mainPath) {
+bool initializeBuiltinSyntaxConfig(ParseContext &context) {
 	context.builtinSyntax = {};
 	context.builtinSyntaxConfigPath.clear();
-	std::vector<std::string> builtinCandidates = {
-#ifdef DYNLEX_WEB
-		"/lib/config.dl",
-		"lib/config.dl",
-#endif
-		std::string(PROJECT_SOURCE_DIR) + "/lib/config.dl",
-		"/usr/share/dynlex/lib/config.dl",
-	};
-	for (const std::string &candidate : builtinCandidates) {
-		if (!context.fileSystem->getFile(candidate))
-			continue;
+	const std::string candidate = (compilerInstallation().sourceRoot / "lib/config.dl").string();
+	if (context.fileSystem->getFile(candidate, lsp::FileReadPurpose::SyntaxConfiguration)) {
 		if (!loadSyntaxConfigFile(context, candidate, context.builtinSyntax))
 			return false;
 		context.builtinSyntaxConfigPath = candidate;
-		break;
 	}
+	return true;
+}
 
+bool initializeSyntaxConfigs(ParseContext &context, const std::string &mainPath) {
+	if (!initializeBuiltinSyntaxConfig(context))
+		return false;
 	context.projectSyntax = context.builtinSyntax;
 	context.projectSyntaxConfigPath = findProjectSyntaxConfigPath(context, mainPath);
 	if (!context.projectSyntaxConfigPath.empty() &&
@@ -717,7 +743,7 @@ SyntaxConfig::Messages::Messages() {
 		"Argument packs preserve source expressions and can only be passed to replacement definitions");
 	set("unknown section", "message", "Unknown section: {section}");
 	set("unexpected class line", "message", "unexpected line in class definition");
-	set("integer literal out of range", "message", "Integer literal exceeds the signed 64-bit range");
+	set("integer literal out of range", "message", "Integer literal exceeds the supported integer width");
 	set("floating point literal out of range", "message", "Floating-point literal exceeds the supported range");
 	set("invalid numeric literal", "message", "Invalid numeric literal");
 	set("function has missing return path", "message", "Function '{function}' does not return a value on every reachable path");

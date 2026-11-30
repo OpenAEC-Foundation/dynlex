@@ -1,16 +1,20 @@
+#include "variableBindings.h"
+
 static bool typeContainsSymbolicClassInstantiation(const DataType &type) {
 	return (type.classDefinition && type.classInstIndex < -1) ||
 		   (type.arrayElementType && typeContainsSymbolicClassInstantiation(*type.arrayElementType));
 }
 
 static PatternTypeConstraintProbe probeDeclaredTypeConstraint(
-	DeclaredTypeConstraintWorkItem &item, ParseContext &parseContext, ResolvedPatternConstraint *resolvedResult = nullptr
+	DeclaredTypeConstraintWorkItem &item, ParseContext &parseContext, ResolvedPatternConstraint *resolvedResult,
+	InferenceContext::DependencyReads reads
 ) {
 	item.failureDiagnostic.reset();
 	GroupingSnapshot originalGrouping = captureGroupingSnapshot(item.expression);
 	resetExpressionTypes(item.expression);
 	InferenceContext::TrialJournal journal;
 	InferenceContext trialContext(parseContext, true);
+	trialContext.dependencyReads = reads;
 	Instantiation signatureInstantiation;
 	trialContext.currentInstantiation = &signatureInstantiation;
 	trialContext.trialJournal = &journal;
@@ -31,7 +35,7 @@ static PatternTypeConstraintProbe probeDeclaredTypeConstraint(
 	}
 	if (!deferred && (!inferred || !producedType) && trialContext.hasTypeFailureDiagnostic)
 		item.failureDiagnostic = trialContext.typeFailureDiagnostic;
-	rollbackTrialJournal(journal);
+	rollbackTrialJournal(trialContext, journal);
 	applyGroupingSnapshot(originalGrouping);
 	item.expression = originalGrouping.root;
 	recomputeRanges(item.expression);
@@ -50,13 +54,10 @@ static bool expressionEvaluatesIntrinsic(Expression *expression, IntrinsicKind k
 		   intrinsicKind(expression->intrinsicName) == kind;
 }
 
-// Records the properties of a `numbers are ...` rule once its line is inferred.
-static bool commitNumberRule(DeclaredTypeConstraintWorkItem &item, ParseContext &parseContext, const TypeConstraint &rule) {
-	CodeLine *line = item.numberRuleLine;
-	line->expression = item.expression;
-	auto *rulesSection = static_cast<ScopeRulesSection *>(line->section);
+static bool
+validateNumberRuleResult(const DeclaredTypeConstraintWorkItem &item, ParseContext &parseContext, const TypeConstraint &rule) {
 	if (!expressionEvaluatesIntrinsic(item.expression, IntrinsicKind::NumberRule)) {
-		parseContext.diagnostics.push_back(
+		parseContext.addDiagnostic(
 			Diagnostic(parseContext, Diagnostic::Level::Error, "number rule not a rule", item.diagnosticRange)
 		);
 		return false;
@@ -64,18 +65,24 @@ static bool commitNumberRule(DeclaredTypeConstraintWorkItem &item, ParseContext 
 	TypeConstraint number = TypeConstraint::any();
 	number.requiresNumeric = true;
 	if (rule.equivalentTo(number)) {
-		parseContext.diagnostics.push_back(Diagnostic(
+		parseContext.addDiagnostic(Diagnostic(
 			parseContext, Diagnostic::Level::Warning, "number rule adds nothing", item.diagnosticRange, "rule",
 			item.diagnosticRange.subString
 		));
 	}
-	rulesSection->rules.numbers = NumberScopeRule{{item.diagnosticRange, rulesSection->absolute}, rule};
-	rulesSection->rules.numberRulePending = false;
 	return true;
 }
 
-static void commitDeclaredTypeConstraint(DeclaredTypeConstraintWorkItem &item, ParseContext &parseContext) {
+// Publish a fresh or dependency-validated rule result without evaluating it again.
+static void commitNumberRule(const DeclaredTypeConstraintWorkItem &item, const TypeConstraint &rule) {
+	auto *rulesSection = static_cast<ScopeRulesSection *>(item.numberRuleLine->section);
+	rulesSection->rules.numbers = NumberScopeRule{{item.diagnosticRange, rulesSection->absolute}, rule};
+	rulesSection->rules.numberRulePending = false;
+}
+
+static void commitDeclaredTypeConstraint(DeclaredTypeConstraintWorkItem &item, ParseContext &parseContext, size_t index) {
 	InferenceContext context(parseContext);
+	context.dependencyReads.constraintProbe = index;
 	Instantiation signatureInstantiation;
 	context.currentInstantiation = &signatureInstantiation;
 	context.unresolvedPatternConstraintSignal = std::make_shared<bool>(false);
@@ -97,6 +104,7 @@ static void commitDeclaredTypeConstraint(DeclaredTypeConstraintWorkItem &item, P
 		readPatternTypeConstraintValue(expression, context, constraint, parameterType),
 		"pattern type-constraint probe and committed result type disagreed"
 	);
+	parseContext.constraintQueries.at(index).value = ParseContext::IncrementalConstraintValue{constraint, parameterType};
 	item.expression = expression;
 	if (item.numberRuleLine) {
 		item.numberRuleConstraint = std::move(constraint);
@@ -110,6 +118,72 @@ static void commitDeclaredTypeConstraint(DeclaredTypeConstraintWorkItem &item, P
 		item.variableReference->declaredTypeConstraint = std::move(constraint);
 		item.variableReference->declaredType = std::move(parameterType);
 	}
+}
+
+#include "declared_constraint_identity.inl"
+
+static std::unordered_map<const VariableReference *, const Section *> variableDefinitionOwners(const Section *root) {
+	std::unordered_map<const VariableReference *, const Section *> owners;
+	const auto visit = [&](auto &&self, const Section *section) -> void {
+		for (const auto &[name, definition] : section->variableDefinitions) {
+			(void)name;
+			requireCompilerInvariant(definition, "section variable definition is null");
+			auto [found, inserted] = owners.emplace(normalizeBindingReference(definition), section);
+			requireCompilerInvariant(inserted || found->second == section, "variable definition belongs to multiple sections");
+		}
+		for (const Section *child : section->children)
+			self(self, child);
+	};
+	visit(visit, root);
+	return owners;
+}
+
+static void recordDeclaredConstraintDependencies(
+	const DeclaredTypeConstraintWorkItem &item, ParseContext &context,
+	const std::unordered_map<const VariableReference *, const Section *> &variableOwners,
+	std::unordered_set<const Section *> &dependencies
+) {
+	auto addVariableOwner = [&](VariableReference *reference) {
+		requireCompilerInvariant(reference, "type-constraint expression has a null variable reference");
+		const VariableReference *definition = normalizeBindingReference(reference);
+		if (auto lookup = context.unboundConstraintVariableScopes.find(definition);
+			lookup != context.unboundConstraintVariableScopes.end()) {
+			// This read searched the lexical scopes without finding a binding.
+			// A later declaration can change that result, even if this candidate
+			// loses overload selection and never emits a diagnostic.
+			for (Section *scope = lookup->second; scope; scope = scope->parent)
+				if (scope == context.mainSection || !scope->patternDefinitions.empty())
+					dependencies.insert(scope);
+			return;
+		}
+		auto owner = variableOwners.find(definition);
+		requireCompilerInvariant(owner != variableOwners.end(), "type-constraint variable has no owning section");
+		for (const Section *section = owner->second; section; section = section->parent)
+			if (section == context.mainSection ||
+				(section->type == SectionType::Function && !section->patternDefinitions.empty())) {
+				dependencies.insert(section);
+				break;
+			}
+	};
+	if (item.variableReference)
+		addVariableOwner(item.variableReference);
+	auto visitMatch = [&](auto &&self, const PatternMatch &match) -> void {
+		for (const PatternDefinition *definition : match.matchingDefinitions)
+			dependencies.insert(definition->section);
+		for (const PatternMatch &child : match.subMatches)
+			self(self, child);
+	};
+	visitExpressionTree(item.expression, [&](Expression *expression) {
+		for (const PatternDefinition *definition :
+			 {expression->selectedPatternDefinition, expression->selectedCallableDefinition})
+			if (definition)
+				dependencies.insert(definition->section);
+		if (expression->patternMatch)
+			visitMatch(visitMatch, *expression->patternMatch);
+		if (expression->kind == Expression::Kind::Variable)
+			addVariableOwner(expression->variable);
+		return false;
+	});
 }
 
 static bool classifyPatternTypeConstraintDependencies(
@@ -128,9 +202,14 @@ static bool classifyPatternTypeConstraintDependencies(
 	return true;
 }
 
+#include "declared_constraint_reuse.inl"
+
 static bool collectDeclaredTypeConstraintWorkItems(
-	ParseContext &parseContext, Section *section, std::vector<DeclaredTypeConstraintWorkItem> &items
+	ParseContext &parseContext, Section *section, std::vector<DeclaredTypeConstraintWorkItem> &items,
+	DeclaredConstraintIdentities &identities
 ) {
+	if (parseContext.variableBindingHooks)
+		parseContext.variableBindingHooks->prepareConstraints(section);
 	if (auto *rulesSection = dynamic_cast<ScopeRulesSection *>(section)) {
 		for (CodeLine *line : section->codeLines) {
 			if (!line->expression)
@@ -138,7 +217,6 @@ static bool collectDeclaredTypeConstraintWorkItems(
 			Range ruleRange(line, line->patternText);
 			ScopeRules &rules = rulesSection->rules;
 			if (rules.numberRulePending) {
-				const SyntaxConfig &syntax = syntaxConfigForRange(parseContext, ruleRange);
 				Diagnostic diagnostic(
 					parseContext, Diagnostic::Level::Error, "scope rule repeated", ruleRange, "rule", line->patternText
 				);
@@ -147,9 +225,9 @@ static bool collectDeclaredTypeConstraintWorkItems(
 						   &static_cast<ScopeRulesSection *>(item.numberRuleLine->section)->rules == &rules;
 				});
 				requireCompilerInvariant(first != items.end(), "pending number rule has no work item");
-				diagnostic.relatedInfo.push_back(
-					{renderConfiguredMessage(syntax, "scope rule repeated", "related rule"), first->diagnosticRange}
-				);
+				diagnostic.relatedInfo.push_back(configuredRelatedInfo(
+					parseContext, ruleRange, "scope rule repeated", "related rule", first->diagnosticRange
+				));
 				parseContext.diagnostics.push_back(std::move(diagnostic));
 				return false;
 			}
@@ -159,6 +237,7 @@ static bool collectDeclaredTypeConstraintWorkItems(
 			item.typeConstraintName = std::string(line->patternText);
 			item.expression = line->expression;
 			item.numberRuleLine = line;
+			item.sourceSection = section;
 			items.push_back(std::move(item));
 		}
 		return true;
@@ -178,7 +257,15 @@ static bool collectDeclaredTypeConstraintWorkItems(
 				if (element.typeConstraintName.empty() || element.resolvedTypeConstraint.isResolved())
 					continue;
 				Range constraintRange = patternElementTypeConstraintRange(*definition, element);
-				Expression *expression = createTypeConstraintExpression(parseContext, definition->section, constraintRange);
+				DeclaredTypeConstraintWorkItem item;
+				item.definition = definition;
+				item.element = &element;
+				item.diagnosticRange = definition->range;
+				item.typeConstraintName = element.typeConstraintName;
+				bool omitExpression = canOmitReusableConstraintExpression(parseContext, item, identities);
+				Expression *expression =
+					omitExpression ? nullptr
+								   : createTypeConstraintExpression(parseContext, definition->section, constraintRange);
 				if (expression && !classifyPatternTypeConstraintDependencies(parseContext, *definition, element, expression)) {
 					destroyTypeConstraintExpression(expression);
 					definitionValid = false;
@@ -189,10 +276,10 @@ static bool collectDeclaredTypeConstraintWorkItems(
 					destroyTypeConstraintExpression(expression);
 					continue;
 				}
-				items.push_back(
-					{definition, &element, nullptr, nullptr, definition->range, element.typeConstraintName, expression,
-					 std::nullopt, nullptr, TypeConstraint{}}
-				);
+				item.expression = expression;
+				item.expressionOmittedForReuse = omitExpression;
+				item.sourceSection = definition->section;
+				items.push_back(std::move(item));
 			}
 		};
 		collectElements(definition->patternElements);
@@ -208,22 +295,30 @@ static bool collectDeclaredTypeConstraintWorkItems(
 				reference && !reference->declaredTypeConstraintName.empty(),
 				"variable constraint declaration has no source constraint"
 			);
+			DeclaredTypeConstraintWorkItem item;
+			item.variable = variable;
+			item.variableReference = reference;
+			item.diagnosticRange = reference->declaredTypeConstraintRange;
+			item.typeConstraintName = reference->declaredTypeConstraintName;
+			item.sourceSection = section;
+			bool omitExpression = canOmitReusableConstraintExpression(parseContext, item, identities);
 			Expression *expression =
-				createTypeConstraintExpression(parseContext, section, reference->declaredTypeConstraintRange);
+				omitExpression ? nullptr
+							   : createTypeConstraintExpression(parseContext, section, reference->declaredTypeConstraintRange);
 			Section *definitionSection = enclosingPatternDefinitionSection(section);
 			if (expression && definitionSection && expressionReferencesSectionPatternParameter(definitionSection, expression)) {
 				reference->hasDependentTypeConstraint = true;
 				destroyTypeConstraintExpression(expression);
 				continue;
 			}
-			items.push_back(
-				{nullptr, nullptr, variable, reference, reference->declaredTypeConstraintRange,
-				 reference->declaredTypeConstraintName, expression, std::nullopt, nullptr, TypeConstraint{}}
-			);
+			item.expression = expression;
+			item.expressionOmittedForReuse = omitExpression;
+			item.sourceSection = section;
+			items.push_back(std::move(item));
 		}
 	}
 	for (Section *child : section->children) {
-		if (!collectDeclaredTypeConstraintWorkItems(parseContext, child, items))
+		if (!collectDeclaredTypeConstraintWorkItems(parseContext, child, items, identities))
 			return false;
 	}
 	return true;
@@ -242,9 +337,31 @@ static bool inferDeclaredTypeConstraints(ParseContext &parseContext) {
 	} provisionalDomainScope{parseContext};
 	materializeExplicitPatternParameterDefinitions(parseContext);
 	std::vector<DeclaredTypeConstraintWorkItem> items;
+	DeclaredConstraintIdentities identities(parseContext);
 	size_t diagnosticsBeforeParsing = parseContext.diagnostics.size();
-	if (!collectDeclaredTypeConstraintWorkItems(parseContext, parseContext.mainSection, items))
+	if (!collectDeclaredTypeConstraintWorkItems(parseContext, parseContext.mainSection, items, identities))
 		return false;
+	const auto variableOwners = variableDefinitionOwners(parseContext.mainSection);
+	using Query = ParseContext::IncrementalConstraintQuery;
+	parseContext.constraintQueries.clear();
+	for (const DeclaredTypeConstraintWorkItem &item : items) {
+		Query query;
+		query.identity = identities.identity(item);
+		query.text = item.typeConstraintName;
+		parseContext.constraintQueries.push_back(std::move(query));
+	}
+	alignDeclaredConstraintQueries(parseContext, identities);
+	parseContext.collectedConstraintQueries = true;
+	for (DeclaredTypeConstraintWorkItem &item : items) {
+		if (!item.expressionOmittedForReuse)
+			continue;
+		parseContext.constraintExpressionsReused++;
+		if (parseContext.retainParsedTemporaryExpression) {
+			Range sourceRange = item.element ? patternElementTypeConstraintRange(*item.definition, *item.element)
+											 : item.variableReference->declaredTypeConstraintRange;
+			parseContext.retainParsedTemporaryExpression(sourceRange, SectionType::Function);
+		}
+	}
 	auto destroyExpressions = [&]() {
 		for (DeclaredTypeConstraintWorkItem &item : items) {
 			if (!item.expression)
@@ -255,7 +372,7 @@ static bool inferDeclaredTypeConstraints(ParseContext &parseContext) {
 		}
 	};
 	for (const DeclaredTypeConstraintWorkItem &item : items) {
-		if (item.expression)
+		if (item.expression || item.expressionOmittedForReuse)
 			continue;
 		if (parseContext.diagnostics.size() == diagnosticsBeforeParsing) {
 			parseContext.diagnostics.push_back(
@@ -267,15 +384,50 @@ static bool inferDeclaredTypeConstraints(ParseContext &parseContext) {
 	}
 
 	size_t unresolvedCount = items.size();
+	struct DiagnosticProductScope {
+		ParseContext &context;
+		std::vector<Diagnostic> *previous;
+		DiagnosticProductScope(ParseContext &context, std::vector<Diagnostic> &product)
+			: context(context), previous(std::exchange(context.activeDiagnosticProduct, &product)) {}
+		~DiagnosticProductScope() { context.activeDiagnosticProduct = previous; }
+	};
+	int pass = 0;
 	while (unresolvedCount > 0) {
+		pass++;
 		if (!initializePatternPathSignatures(parseContext)) {
 			destroyExpressions();
 			return false;
 		}
 		bool madeProgress = false;
-		for (DeclaredTypeConstraintWorkItem &item : items) {
-			if (!item.expression)
+		for (size_t itemIndex = 0; itemIndex < items.size(); itemIndex++) {
+			DeclaredTypeConstraintWorkItem &item = items[itemIndex];
+			if (!item.expression && !item.expressionOmittedForReuse)
 				continue;
+			Query &query = parseContext.constraintQueries[itemIndex];
+			const Query *prior =
+				parseContext.priorConstraintQueries.empty() ? nullptr : &parseContext.priorConstraintQueries.at(itemIndex);
+			bool reuseItem = prior && prior->reusable;
+			if (reuseItem && prior->state == Query::State::Blocked) {
+				// A fixed-point product proves deferral, not a per-query error.
+				// Independent queries must still run before a cycle is diagnosed.
+				DiagnosticProductScope diagnosticScope(parseContext, query.diagnostics);
+				query.state = prior->state;
+				query.pass = pass;
+				query.dependencies = prior->dependencies;
+				query.readsReused = true;
+				for (const Diagnostic &diagnostic : prior->diagnostics)
+					parseContext.addDiagnostic(diagnostic);
+				parseContext.constraintProbesReused++;
+				continue;
+			}
+			if (reuseItem) {
+				requireCompilerInvariant(
+					prior->pass >= pass && prior->state != Query::State::Pending,
+					"reused type-constraint probe passed before its pending item"
+				);
+				if (prior->pass > pass)
+					continue;
+			}
 			if ((!item.definition || !item.element) && (!item.variable || !item.variableReference) && !item.numberRuleLine) {
 				destroyExpressions();
 				crashCompilerBug("declared type-constraint work item lost its target");
@@ -285,52 +437,118 @@ static bool inferDeclaredTypeConstraints(ParseContext &parseContext) {
 				const CodeLine *governedLine = item.element ? item.definition->range.line : item.variableReference->range.line;
 				bool numberRulePending = false;
 				effectiveNumberRule(parseContext, governedLine, &numberRulePending);
-				if (numberRulePending)
+				if (numberRulePending) {
+					requireCompilerInvariant(!reuseItem, "reused type-constraint pass still waits for a number rule");
 					continue;
+				}
 			}
-			PatternTypeConstraintProbe probe = probeDeclaredTypeConstraint(item, parseContext);
+			DiagnosticProductScope diagnosticScope(parseContext, query.diagnostics);
+			if (reuseItem && prior->state == Query::State::Failed) {
+				query.state = prior->state;
+				query.pass = pass;
+				query.dependencies = prior->dependencies;
+				query.readsReused = true;
+				for (const Diagnostic &diagnostic : prior->diagnostics)
+					parseContext.addDiagnostic(diagnostic);
+				parseContext.constraintProbesReused++;
+				destroyExpressions();
+				return false;
+			}
+			PatternTypeConstraintProbe probe = PatternTypeConstraintProbe::Ready;
+			if (reuseItem)
+				parseContext.constraintProbesReused++;
+			else {
+				// Keep every syntactic candidate and binding read, including
+				// attempts that defer or later lose a grouping trial.
+				recordDeclaredConstraintDependencies(item, parseContext, variableOwners, query.dependencies);
+				probe = probeDeclaredTypeConstraint(item, parseContext, nullptr, {.constraintProbe = itemIndex});
+				parseContext.constraintProbesRun++;
+			}
 			if (probe == PatternTypeConstraintProbe::Deferred)
 				continue;
 			if (probe == PatternTypeConstraintProbe::Invalid || probe == PatternTypeConstraintProbe::Impure) {
 				if (probe == PatternTypeConstraintProbe::Invalid && item.failureDiagnostic) {
-					parseContext.diagnostics.push_back(std::move(*item.failureDiagnostic));
+					parseContext.addDiagnostic(std::move(*item.failureDiagnostic));
 				} else if (probe == PatternTypeConstraintProbe::Invalid) {
-					parseContext.diagnostics.push_back(
+					parseContext.addDiagnostic(
 						unknownTypeConstraintDiagnostic(parseContext, item.diagnosticRange, item.typeConstraintName)
 					);
 				} else {
-					parseContext.diagnostics.push_back(Diagnostic(
+					parseContext.addDiagnostic(Diagnostic(
 						parseContext, Diagnostic::Level::Error, "impure type constraint", item.diagnosticRange,
 						"type_constraint", item.typeConstraintName
 					));
 				}
+				query.state = Query::State::Failed;
+				query.pass = pass;
 				destroyExpressions();
 				return false;
 			}
-			commitDeclaredTypeConstraint(item, parseContext);
+			bool reuseValue = reuseItem && prior->value;
+			if (reuseValue) {
+				const auto &value = *prior->value;
+				if (item.numberRuleLine) {
+					item.numberRuleConstraint = value.constraint;
+				} else if (item.element) {
+					item.element->resolvedTypeConstraint = value.constraint;
+					item.element->resolvedParameterType = value.parameterType;
+				} else {
+					requireCompilerInvariant(item.variableReference, "reused declared type constraint has no target");
+					item.variableReference->declaredTypeConstraint = value.constraint;
+					item.variableReference->declaredType = value.parameterType;
+				}
+				query.value = value;
+				query.dependencies = prior->dependencies;
+				for (const Diagnostic &diagnostic : prior->diagnostics)
+					parseContext.addDiagnostic(diagnostic);
+				parseContext.constraintValuesReused++;
+			} else {
+				commitDeclaredTypeConstraint(item, parseContext, itemIndex);
+				recordDeclaredConstraintDependencies(item, parseContext, variableOwners, query.dependencies);
+			}
 			if (item.numberRuleLine) {
-				if (!commitNumberRule(item, parseContext, item.numberRuleConstraint)) {
+				item.numberRuleLine->expression = item.expression;
+				if (!reuseValue && !validateNumberRuleResult(item, parseContext, item.numberRuleConstraint)) {
+					query.state = Query::State::Failed;
+					query.pass = pass;
 					item.expression = nullptr;
 					destroyExpressions();
 					return false;
 				}
+				commitNumberRule(item, item.numberRuleConstraint);
 			} else {
 				destroyTypeConstraintExpression(item.expression);
 			}
+			query.state = Query::State::Ready;
+			query.pass = pass;
+			query.readsReused = reuseItem;
 			item.expression = nullptr;
+			item.expressionOmittedForReuse = false;
 			unresolvedCount--;
 			madeProgress = true;
 		}
 		if (madeProgress)
 			continue;
 		auto unresolved = std::find_if(items.begin(), items.end(), [](const DeclaredTypeConstraintWorkItem &item) {
-			return item.expression != nullptr;
+			return item.expression != nullptr || item.expressionOmittedForReuse;
 		});
 		requireCompilerInvariant(unresolved != items.end(), "type-constraint worklist lost its unresolved item");
-		parseContext.diagnostics.push_back(Diagnostic(
+		parseContext.addDiagnostic(Diagnostic(
 			parseContext, Diagnostic::Level::Error, "cyclic type constraint", unresolved->diagnosticRange, "type_constraint",
 			unresolved->typeConstraintName
 		));
+		// Blocked owners form one fixed-point frontier. Store each owner
+		// once per query; cache invalidation expands the shared frontier.
+		for (size_t index = 0; index < items.size(); index++)
+			if (items[index].expression || items[index].expressionOmittedForReuse) {
+				Section *owner = items[index].sourceSection;
+				while (owner->parent && owner->patternDefinitions.empty())
+					owner = owner->parent;
+				Query &query = parseContext.constraintQueries[index];
+				query.state = Query::State::Blocked;
+				query.pass = pass;
+				query.dependencies.insert(owner);
+			}
 		destroyExpressions();
 		return false;
 	}

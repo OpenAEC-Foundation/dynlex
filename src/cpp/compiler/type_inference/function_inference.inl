@@ -16,8 +16,17 @@ static bool inferExpression(
 static DataType ensureExpressionType(Expression *&expr, InferenceContext &context, const BindingFrameStack &bindingFrameStack);
 [[gnu::noinline]] static void resetExpressionTypes(Expression *expr);
 #include "type_resolution.inl"
+#include "variable_usage_validation.inl"
 #include <bit>
 #include <memory>
+
+static std::shared_ptr<const GroupingProduct> captureGroupingProduct(
+	const std::shared_ptr<const GroupingTrace> &, const std::shared_ptr<const GroupingTrace> &,
+	const std::shared_ptr<const VariableStorageScope> & = {}
+);
+static void observeGroupingResult(const Instantiation &, InferenceContext &);
+static void observeGroupingProbe(const InferenceContext &, InferenceContext &);
+static bool sameGroupingResults(const GroupingProduct &, const GroupingProduct &);
 
 static DataType effectiveInferredExpressionType(Expression *expression) {
 	if (!expression)
@@ -56,29 +65,11 @@ static bool definitionsHaveUnresolvedTypeConstraints(const std::vector<PatternDe
 	});
 }
 
+#include "deferred_inference_diagnostics.inl"
 #include "execution_state.inl"
+#include "inference_failure_products.inl"
 
-// Reuse a binding only when inferring it made no execution-state change and
-// that exact state still holds. Mutating arguments are replayed at their use.
-struct InferredArgumentScope {
-	InferenceContext &context;
-	const InferredArgumentScope *parent;
-	std::unordered_map<Expression *, InferenceExecutionSnapshot> unchanged;
-
-	explicit InferredArgumentScope(InferenceContext &context) : context(context), parent(context.inferredArguments) {
-		context.inferredArguments = this;
-	}
-	~InferredArgumentScope() { context.inferredArguments = parent; }
-
-	bool reusable(Expression *expression) const {
-		for (auto *scope = this; scope; scope = scope->parent) {
-			auto found = scope->unchanged.find(expression);
-			if (found != scope->unchanged.end() && found->second.matches(context))
-				return true;
-		}
-		return false;
-	}
-};
+#include "inferred_arguments.inl"
 
 struct InstantiationProgressSnapshot {
 	DataType returnType;
@@ -86,6 +77,7 @@ struct InstantiationProgressSnapshot {
 	std::vector<DataType> argumentTypes;
 	std::unordered_map<std::string, DataType> parameterOutputTypesByName;
 	std::unordered_map<std::string, CompileTimeValue> constantParameterValues;
+	std::unordered_set<VariableReference *> accessedGlobalReferences;
 	std::unordered_set<VariableReference *> writtenGlobalReferences;
 	std::unordered_map<VariableReference *, CompileTimeValue> finalGlobalConstantValues;
 	GlobalAddressProvenance finalGlobalAddressProvenance;
@@ -111,6 +103,7 @@ static std::unique_ptr<InstantiationProgressSnapshot> snapshotInstantiationProgr
 	snapshot->argumentTypes = instantiation.argumentTypes;
 	snapshot->parameterOutputTypesByName = instantiation.parameterOutputTypesByName;
 	snapshot->constantParameterValues = instantiation.constantParameterValues;
+	snapshot->accessedGlobalReferences = instantiation.accessedGlobalReferences;
 	snapshot->writtenGlobalReferences = instantiation.writtenGlobalReferences;
 	snapshot->finalGlobalConstantValues = instantiation.finalGlobalConstantValues;
 	snapshot->finalGlobalAddressProvenance = instantiation.finalGlobalAddressProvenance;
@@ -130,10 +123,11 @@ static std::unique_ptr<InstantiationProgressSnapshot> snapshotInstantiationProgr
 
 static void joinAddressProvenance(AddressProvenance &destination, const AddressProvenance &source);
 
-// Applies a callee's global write effects to the caller context, mirroring a
-// direct store to each written global: the caller's own effect summary and the
-// value produced by the callee in the current execution state.
-static void mergeCalleeGlobalWritesIntoCaller(InferenceContext &context, const Instantiation &inst) {
+// Callee accesses are execution effects. Their query inputs remain dependencies
+// of the callee rather than becoming direct type reads by its caller.
+static void mergeCalleeGlobalEffectsIntoCaller(InferenceContext &context, const Instantiation &inst) {
+	for (VariableReference *reference : inst.accessedGlobalReferences)
+		context.noteGlobalEffectAccess(reference);
 	for (VariableReference *reference : inst.addressTakenGlobalReferences)
 		context.currentAddressState.write().addressTakenVariables.insert({reference, nullptr});
 	for (VariableReference *reference : inst.writtenGlobalReferences) {
@@ -292,6 +286,11 @@ static bool variableIsCurrentInstantiationParameter(const InferenceContext &cont
 	return variable && variableReferenceIsCurrentInstantiationParameter(context, variable->definition);
 }
 
+static bool variableIsFixedParameter(const InferenceContext &context, Variable *variable) {
+	return variableIsCurrentInstantiationParameter(context, variable) &&
+		   context.currentInstantiation->requiredCompileTimeParameters.contains(variable->name);
+}
+
 static InstantiationPurity classifyPropertyIntrinsicPurity(
 	Expression *propertyExpr, InferenceContext &context, const BindingFrameStack &flexBindingFrameStack,
 	bool writingThroughProperty = false
@@ -325,14 +324,19 @@ static InstantiationPurity classifyPropertyIntrinsicPurity(
 
 static InstantiationPurity
 classifyStoreIntrinsicPurity(Expression *storeExpr, InferenceContext &context, const BindingFrameStack &flexBindingFrameStack) {
-	if (!storeExpr || storeExpr->arguments.size() <= 1)
+	if (!storeExpr || storeExpr->arguments.size() <= 2)
 		crashCompilerBug("store purity classification encountered malformed intrinsic arguments");
+	// Copying into managed storage invokes the value's user-defined lifecycles.
+	if (typeHasManagedLifecycle(effectiveInferredExpressionType(storeExpr->arguments[2])))
+		return InstantiationPurity::Impure;
 	ResolvedBindingLayers resolvedDestination =
 		resolveInferenceBindingLayers(storeExpr->arguments[1], flexBindingFrameStack, &context);
 	Expression *destinationExpr = resolvedDestination.expression;
 	BindingFrameStack destinationBindingFrameStack = std::move(resolvedDestination.bindingFrameStack);
 	if (!destinationExpr)
 		return InstantiationPurity::Impure;
+	if (destinationExpr->subjectSetter && destinationExpr->subjectSetter->subjectPlace)
+		destinationExpr = destinationExpr->subjectSetter->subjectPlace;
 	if (destinationExpr->kind == Expression::Kind::Variable) {
 		Variable *variable = findVariableForExpression(destinationExpr);
 		if (!variable)
@@ -355,6 +359,12 @@ classifyCustomIntrinsicPurity(Expression *expr, InferenceContext &context, const
 	if (!expr)
 		return InstantiationPurity::Impure;
 	switch (intrinsicKind(expr->intrinsicName)) {
+	case IntrinsicKind::Construct:
+		return typeHasManagedLifecycle(expr->type) ? InstantiationPurity::Impure : InstantiationPurity::Pure;
+	case IntrinsicKind::Return:
+		return expr->arguments.size() > 1 && typeHasManagedLifecycle(effectiveInferredExpressionType(expr->arguments[1]))
+				   ? InstantiationPurity::Impure
+				   : InstantiationPurity::Pure;
 	case IntrinsicKind::SetSubject: {
 		DataType type = effectiveInferredExpressionType(expr->arguments[1]);
 		if (type.isMetaType())
@@ -362,6 +372,7 @@ classifyCustomIntrinsicPurity(Expression *expr, InferenceContext &context, const
 		return typeHasRefinableStructure(type) || typeHasManagedLifecycle(type) ? InstantiationPurity::Impure
 																				: InstantiationPurity::Pure;
 	}
+	case IntrinsicKind::Assign:
 	case IntrinsicKind::Store:
 		return classifyStoreIntrinsicPurity(expr, context, flexBindingFrameStack);
 	case IntrinsicKind::Property:
@@ -398,16 +409,15 @@ static void setRecursiveInferenceFailure(
 	Range diagnosticRange = definition ? definition->range : fallbackRange;
 	if (functionName.empty())
 		functionName = definition ? (std::string)definition->range.subString : "<expression>";
-	std::string detail = renderConfiguredMessage(
-		syntaxConfigForRange(context.parseContext, diagnosticRange), "recursive type inference did not converge", "message",
-		{{"function", functionName}}
+	Diagnostic diagnostic = context.setConfiguredTypeFailure(
+		diagnosticRange, "recursive type inference did not converge", "message", {{"function", functionName}}
 	);
-	context.setTypeFailure(detail);
 	// Candidate failures from the final reinference pass are provisional: the
 	// fixed-point check owns the terminal cause once that pass makes no
 	// progress. Keep unrelated grouping priorities unchanged.
 	Range failureRange = context.typeFailureSnapshot.range.line ? context.typeFailureSnapshot.range : diagnosticRange;
-	context.fail(buildFailureDetailDiagnostic(failureRange, std::move(detail)), 2);
+	diagnostic.range = failureRange;
+	context.fail(std::move(diagnostic), 2);
 }
 
 template <typename InferPassFn>
@@ -419,6 +429,44 @@ static bool runInstantiationReinferenceLoop(
 	InferenceContext &context, Instantiation &instantiation, PatternDefinition *definition, const Range &fallbackRange,
 	std::string functionName, bool canDeferToCaller, InferPassFn &&inferPass
 ) {
+	requireCompilerInvariant(
+		!instantiation.inferenceReusedFromCache || (context.parseContext.inferenceProducts && instantiation.groupingProduct),
+		"cached inference has no grouping query owner"
+	);
+	struct RetainInferenceProducts {
+		InferenceContext &context;
+		Instantiation &instance;
+		std::shared_ptr<const GroupingTrace> begin;
+		bool ambiguityRequested;
+		std::shared_ptr<const GroupingProduct> priorGrouping;
+		decltype(Instantiation::pureReturnValuesByArguments) values;
+		bool complete;
+		~RetainInferenceProducts() {
+			if (context.parseContext.inferenceProducts) {
+				instance.groupingProduct = captureGroupingProduct(context.groupingTrace, begin, instance.storageScope);
+				instance.groupingAmbiguityRequested = ambiguityRequested;
+			}
+			if (priorGrouping && !sameGroupingResults(*priorGrouping, *instance.groupingProduct))
+				return;
+			instance.pureReturnValuesByArguments.merge(values);
+			instance.pureReturnValuesComplete &= complete;
+		}
+	} retained{
+		context,
+		instantiation,
+		context.groupingTrace,
+		!context.trial || context.detectGroupingAmbiguity,
+		instantiation.inferenceReusedFromCache ? instantiation.groupingProduct : nullptr,
+		instantiation.inferenceReusedFromCache ? std::move(instantiation.pureReturnValuesByArguments)
+											   : decltype(Instantiation::pureReturnValuesByArguments){},
+		!instantiation.inferenceReusedFromCache || instantiation.pureReturnValuesComplete
+	};
+	instantiation.inferenceReusedFromCache = false;
+	instantiation.inferenceProductIdentity.clear();
+	instantiation.failure.reset();
+	instantiation.bodyInferred = false;
+	instantiation.valueSummaryChanged = false;
+	instantiation.pureReturnValuesComplete = true;
 	size_t reinferPass = 0;
 	constexpr size_t maxReinferPasses = 32;
 	while (true) {
@@ -429,6 +477,9 @@ static bool runInstantiationReinferenceLoop(
 			if (!instantiation.needsReinfer)
 				return false;
 		} else if (!instantiation.needsReinfer) {
+			validateVariableUsage(
+				context, instantiation.body->sourceSection, instantiation.body.get(), {}, instantiation.body->storageScope
+			);
 			return true;
 		}
 		if (*afterPass == *beforePass) {
@@ -447,40 +498,7 @@ static bool runInstantiationReinferenceLoop(
 	}
 }
 
-static void rollbackTrialJournal(InferenceContext::TrialJournal &journal) {
-	for (auto it = journal.borrowedExpressionUndo.rbegin(); it != journal.borrowedExpressionUndo.rend(); ++it)
-		*it->expression = std::move(it->value);
-	for (Section *section : journal.touchedSections)
-		resetSectionExpressionTypes(section);
-	for (auto it = journal.variableTypeUndo.rbegin(); it != journal.variableTypeUndo.rend(); ++it) {
-		it->variable->type = it->type;
-		it->variable->typeOriginRange = it->typeOriginRange;
-		it->variable->typeOriginFloatLiteralReplacement = it->typeOriginFloatLiteralReplacement;
-	}
-	for (auto it = journal.instantiationUndo.rbegin(); it != journal.instantiationUndo.rend(); ++it) {
-		*it->instantiation = std::move(*it->value);
-	}
-	for (auto it = journal.sectionInstantiationUndo.rbegin(); it != journal.sectionInstantiationUndo.rend(); ++it) {
-		auto instantiationIt = it->section->instantiations.find(it->key);
-		if (it->existed) {
-			if (instantiationIt == it->section->instantiations.end()) {
-				crashCompilerBug(
-					"trial rollback lost a previously-existing section instantiation; instantiation map changed unexpectedly"
-				);
-			}
-			instantiationIt->second = it->value;
-			continue;
-		}
-		if (instantiationIt == it->section->instantiations.end())
-			crashCompilerBug("trial rollback expected to erase a provisional section instantiation, but it was missing");
-		it->section->instantiations.erase(instantiationIt);
-	}
-	for (auto it = journal.classInstantiationSizes.rbegin(); it != journal.classInstantiationSizes.rend(); ++it) {
-		if (it->first->instantiations.size() < it->second)
-			crashCompilerBug("trial rollback observed class instantiation list shrink below recorded snapshot");
-		it->first->instantiations.resize(it->second);
-	}
-}
+#include "inference_trial_rollback.inl"
 
 static bool instantiationKeyHasOnlyKnownCompileTimeParameters(const InstantiationKey &key) {
 	for (const auto &[parameterName, value] : key.compileTimeParameters) {
@@ -595,7 +613,9 @@ struct ScopedSectionLocalVariableState {
 	};
 	std::vector<Entry> entries;
 
-	explicit ScopedSectionLocalVariableState(Section *section) {
+	explicit ScopedSectionLocalVariableState(ParseContext &context, Section *section) {
+		if (context.demandBodyResolution)
+			context.demandBodyResolution(section);
 		section->forEachExecutionSection([&](Section *current) {
 			for (const auto &[name, variable] : current->variables) {
 				(void)name;
@@ -649,11 +669,11 @@ static bool expressionContainsTargetExpression(Expression *expr, Expression *tar
 static bool expressionIsLValueOnlyUse(const InferenceContext &context, Expression *expr) {
 	if (!expr || context.expressionStack.size() < 2)
 		return false;
-	Expression *consumer = context.expressionStack[context.expressionStack.size() - 2];
+	Expression *consumer = context.expressionStack[context.expressionStack.size() - 2].expression;
 	if (!consumer || consumer->kind != Expression::Kind::IntrinsicCall)
 		return false;
 	IntrinsicKind kind = intrinsicKind(consumer->intrinsicName);
-	if ((kind == IntrinsicKind::Store || kind == IntrinsicKind::AddressOf) && consumer->arguments.size() > 1)
+	if ((isVariableStoreIntrinsic(kind) || kind == IntrinsicKind::AddressOf) && consumer->arguments.size() > 1)
 		return expressionContainsTargetExpression(consumer->arguments[1], expr);
 	return false;
 }
@@ -791,7 +811,7 @@ static ImplicitPromotionTraceResult traceImplicitPromotionUse(
 		if (consumer == firstReference)
 			continue;
 		if (consumer->kind == Expression::Kind::IntrinsicCall) {
-			if (intrinsicKind(consumer->intrinsicName) == IntrinsicKind::Store && consumer->arguments.size() > 1 &&
+			if (isVariableStoreIntrinsic(intrinsicKind(consumer->intrinsicName)) && consumer->arguments.size() > 1 &&
 				expressionContainsTargetExpression(consumer->arguments[1], firstReference)) {
 				ImplicitPromotionTraceResult result;
 				result.reachesStore = true;
@@ -884,15 +904,14 @@ appendUnboundParameterTrace(InferenceContext &context, Expression *argumentExpre
 			Range elementRange = findUnboundParameterElementRange(context, name);
 			if (!elementRange.line)
 				return;
-			std::string message = renderConfiguredMessage(
-				syntaxConfigForRange(context.parseContext, elementRange), "unbound choice parameter", "message",
-				{{"name", name}}
+			RelatedInfo note = configuredRelatedInfo(
+				context.parseContext, elementRange, "unbound choice parameter", "message", elementRange, {{"name", name}}
 			);
 			for (const RelatedInfo &existing : relatedInfo) {
-				if (existing.message == message)
+				if (existing.message == note.message)
 					return;
 			}
-			relatedInfo.push_back({std::move(message), elementRange});
+			relatedInfo.push_back(std::move(note));
 			return;
 		}
 		for (Expression *argument : expression->arguments)

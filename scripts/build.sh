@@ -7,14 +7,36 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Parse arguments
 LINT=true
 BUILD_TYPE=Optimized
-for arg in "$@"; do
+JOBS=""
+JOBS_SET=false
+TEST_TOOLS=false
+while (( $# )); do
+    arg="$1"
     case $arg in
         --lint=false) LINT=false ;;
         --lint=true) LINT=true ;;
         --debug) BUILD_TYPE=Debug ;;
         --release) BUILD_TYPE=Release; LINT=false ;;
+        --test-tools) TEST_TOOLS=true ;;
+        -j|--jobs)
+            if (( $# < 2 )); then
+                echo "Missing job count for $arg" >&2
+                exit 2
+            fi
+            JOBS="$2"
+            JOBS_SET=true
+            shift
+            ;;
+        -j[0-9]*) JOBS="${arg#-j}"; JOBS_SET=true ;;
+        --jobs=*) JOBS="${arg#--jobs=}"; JOBS_SET=true ;;
+        *) echo "Unknown build argument: $arg" >&2; exit 2 ;;
     esac
+    shift
 done
+if [[ "$JOBS_SET" == true && ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Build job count must be a positive integer: $JOBS" >&2
+    exit 2
+fi
 
 dynlex_resolve_bootstrap_compilers
 CLANG="$DYNLEX_LLVM_BOOTSTRAP_CC"
@@ -159,7 +181,11 @@ if [ "$LINT" = "true" ]; then
     fi
 fi
 
-if command -v nproc >/dev/null 2>&1; then
+if [[ -n "$JOBS" ]]; then
+    : # An explicit job count takes precedence over environment and host defaults.
+elif [[ -n "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]]; then
+    JOBS="$CMAKE_BUILD_PARALLEL_LEVEL"
+elif command -v nproc >/dev/null 2>&1; then
     JOBS="$(nproc)"
 elif command -v getconf >/dev/null 2>&1; then
     JOBS="$(getconf _NPROCESSORS_ONLN)"
@@ -169,4 +195,8 @@ else
     JOBS=1
 fi
 
-ninja -j"$JOBS"
+if [[ "$TEST_TOOLS" == true ]]; then
+    ninja -j"$JOBS" all dynlex_required_test_tools
+else
+    ninja -j"$JOBS"
+fi

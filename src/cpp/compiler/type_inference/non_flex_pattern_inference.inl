@@ -17,9 +17,7 @@
 			if (argTypeResult.deferred && context.currentInstantiation)
 				return false;
 			if (context.trial) {
-				context.setTypeFailure(renderConfiguredMessage(
-					syntaxConfigForRange(context.parseContext, expr->range), "undeduced argument type in trial inference"
-				));
+				context.setConfiguredTypeFailure(expr->range, "undeduced argument type in trial inference");
 				DefinitionPatternElement *parameterElement = findParameterElement(def->patternElements, parameterName);
 				if (parameterElement && parameterElement->promotedFromVariableLike && argumentExpression &&
 					argumentExpression->kind == Expression::Kind::Variable && argumentExpression->variable &&
@@ -49,18 +47,77 @@
 	if (context.trial && context.trialJournal)
 		context.trialJournal->recordSectionInstantiationWrite(matchedSection, instantiationKey);
 	Instantiation &inst = matchedSection->instantiations[instantiationKey];
+	inst.invokedDefinition = def;
+	auto storageScope = context.parseContext.storageScopeForInstantiation(matchedSection, instantiationKey);
+	inst.storageScope = storageScope;
+	context.recordBodyRead(*matchedSection, storageScope);
 	expr->selectedInstantiation = &inst;
 	if (inst.argumentTypes.empty()) {
 		inst.argumentTypes = argTypes;
 	} else {
 		requireCompilerInvariant(inst.argumentTypes == argTypes, "Instantiation argumentTypes diverged from map key");
 	}
+	bool knownCallArguments = false;
+	std::vector<std::pair<std::string, CompileTimeValue>> knownValues;
+	if (context.parseContext.reuseInferredInstantiation || inst.inferenceReusedFromCache) {
+		std::vector<std::pair<std::string, Expression *>> knownBindings;
+		knownCallArguments = collectKnownCallArgumentValues(expr, def, [&](Expression *argumentExpression) {
+			return resolveStoredCompileTimeValue(argumentExpression, flexBindingFrameStack, &context);
+		}, knownBindings, knownValues);
+	}
+	std::vector<CompileTimeValue> argumentValues =
+		knownCallArguments ? compileTimeArgumentValueVector(knownValues) : std::vector<CompileTimeValue>{};
+	bool unavailable = context.parseContext.inferenceProducts && !inst.inferring &&
+					   !inferenceInstanceAvailable(context.parseContext, inst.storageScope, &context);
+	if ((!inst.returnType.isDeduced() || (inst.inferenceReusedFromCache && unavailable)) &&
+		context.parseContext.reuseInferredInstantiation) {
+		seedInstantiationParameterTypes(inst, paramBindings, argTypes);
+		bool prepared = context.parseContext.reuseInferredInstantiation(
+			matchedSection, instantiationKey, inst,
+			knownCallArguments ? ParseContext::InferenceReuseUse::ConstantCall : ParseContext::InferenceReuseUse::RuntimeCall,
+			&context, knownCallArguments ? &argumentValues : nullptr
+		);
+		if (!prepared && unavailable) {
+			inst.failure.reset();
+			inst.needsReinfer = true;
+		}
+	} else if (inst.inferenceReusedFromCache && !knownCallArguments && !inst.needsReinfer &&
+			   !inst.pureReturnValuesByArguments.empty() && context.parseContext.reuseInferredInstantiation) {
+		bool prepared = context.parseContext.reuseInferredInstantiation(
+			matchedSection, instantiationKey, inst, ParseContext::InferenceReuseUse::RuntimeCall, &context, nullptr
+		);
+		requireCompilerInvariant(prepared, "cached pure observations changed before runtime use");
+	}
+	if (context.parseContext.inferenceProducts && inst.valid && inst.returnType.isDeduced() && !inst.inferring &&
+		!supportsGroupingQuery(inst, &context))
+		inst.needsReinfer = true;
+	if (inst.failure) {
+		if (context.parseContext.inferenceProducts && !inst.groupingProduct->providedInstances.empty())
+			recordInferenceInstance(context, inst.storageScope, false);
+		replayInferenceFailure(context, *inst.failure);
+		return true;
+	}
+	if (knownCallArguments && inst.inferenceReusedFromCache && inst.purity == InstantiationPurity::Pure &&
+		inst.returnType.kind != DataType::Kind::Void) {
+		if (inst.pureReturnValuesByArguments.contains(argumentValues))
+			context.parseContext.pureValueSummaryHits++;
+		else if (!inst.bodyInferred && (!context.parseContext.restoreInferredBody ||
+										!context.parseContext.restoreInferredBody(matchedSection, inst, &context)))
+			inst.needsReinfer = true;
+	}
 	std::optional<InstantiationKey> refinedInstantiationKey;
-	bool hasReusableInstantiation = inst.valid && inst.returnType.isDeduced() && !inst.needsReinfer;
+	bool hasReusableInstantiation = inst.valid && inst.returnType.isDeduced() && !inst.needsReinfer &&
+									(!context.parseContext.inferenceProducts ||
+									 inferenceInstanceAvailable(context.parseContext, inst.storageScope, &context));
+	if (!inst.inferring && hasReusableInstantiation) {
+		observeGroupingResult(inst, context);
+		publishDeferredInferenceDiagnostics(context, inst);
+	}
 	if (!inst.inferring && !hasReusableInstantiation) {
-		ScopedSectionLocalVariableState calleeVariableState(matchedSection);
+		int failureBase = static_cast<int>(context.diagnosticTraceDepth());
+		ScopedSectionLocalVariableState calleeVariableState(context.parseContext, matchedSection);
 		if (context.trial)
-			inst.body = context.cloneSectionBody(matchedSection);
+			inst.body = context.cloneSectionBody(matchedSection, nullptr, storageScope);
 		Instantiation *savedInst = context.currentInstantiation;
 		size_t callerMemoryFlexBase = context.memoryFlexBase;
 		auto callerKnownConstants = context.currentVariableValues;
@@ -71,6 +128,7 @@
 			context, inst, def, expr->range, (std::string)def->range.subString, savedInst != nullptr, [&]() -> bool {
 			seedInstantiationParameterTypes(inst, paramBindings, argTypes);
 			beginParameterOutputReinference(inst);
+			inst.accessedGlobalReferences.clear();
 			inst.writtenGlobalReferences.clear();
 			inst.finalGlobalConstantValues.clear();
 			inst.finalGlobalAddressProvenance.clear();
@@ -88,17 +146,7 @@
 			inst.pureReturnValuesByArguments.clear();
 			seedInstantiationCompileTimeParameters(
 				inst, paramBindings, argTypes, inst.requiredCompileTimeParameters, [&](Expression *argumentExpression) {
-				if (context.trial) {
-					auto trialIt = context.trialExpressionValues.find(argumentExpression);
-					if (trialIt != context.trialExpressionValues.end())
-						return trialIt->second;
-					if (context.inheritedTrialExpressionValues) {
-						auto inheritedIt = context.inheritedTrialExpressionValues->find(argumentExpression);
-						if (inheritedIt != context.inheritedTrialExpressionValues->end())
-							return inheritedIt->second;
-					}
-				}
-				return getExpressionCompileTimeValue(argumentExpression);
+				return context.lookupStoredExpressionValue(argumentExpression);
 			}
 			);
 			inst.needsReinfer = false;
@@ -116,7 +164,8 @@
 			bool savedReinferSuppression = context.suppressReinferPassDiagnostics;
 			context.suppressReinferPassDiagnostics = true;
 			if (!inst.body)
-				inst.body = context.cloneSectionBody(matchedSection);
+				inst.body = context.cloneSectionBody(matchedSection, nullptr, storageScope);
+			context.parseContext.functionBodyInferencePasses++;
 			bool passSucceeded =
 				inferSection(matchedSection, inst.body.get(), nullptr, context, {}, &instantiationFallsThrough);
 			finishParameterOutputReinference(context, inst, passSucceeded);
@@ -149,12 +198,15 @@
 		);
 		if (inferenceSucceeded && !inst.needsReinfer)
 			inferenceSucceeded = validateLocalVariableTypes(matchedSection, *inst.body, context);
+		if (!inferenceSucceeded && !inst.needsReinfer)
+			inst.failure = captureInferenceFailure(context, failureBase);
 		context.currentVariableValues = std::move(callerKnownConstants);
 		context.currentAddressState = std::move(callerAddressState);
 		context.currentSubject = callerSubject;
 		context.currentInstantiation = savedInst;
 		context.memoryFlexBase = callerMemoryFlexBase;
 		inst.valid = inferenceSucceeded;
+		inst.bodyInferred = inst.valid && !inst.needsReinfer;
 		if (inferenceSucceeded && inst.needsReinfer)
 			propagateUnresolvedRecursiveDependencyToCaller(context, savedInst);
 		refinedInstantiationKey =
@@ -165,6 +217,8 @@
 		observeUnresolvedRecursiveDependency(context);
 	}
 	if (!inst.valid) {
+		if (!inst.inferring)
+			noteInferenceProduct(inst, context);
 		context.typesValid = false;
 		return true;
 	}
@@ -185,7 +239,7 @@
 		if (binding != paramBindings.end())
 			refineStorageExpressionType(binding->second, outputType, context, flexBindingFrameStack);
 	}
-	mergeCalleeGlobalWritesIntoCaller(context, inst);
+	mergeCalleeGlobalEffectsIntoCaller(context, inst);
 	mergeInstantiationPurityIntoCaller(context, inst);
 	AddressProvenance callArgumentProvenance;
 	for (const auto &[parameterName, argumentExpression] : paramBindings) {
@@ -226,7 +280,10 @@
 		node.key() = *refinedInstantiationKey;
 		auto insertResult = matchedSection->instantiations.insert(std::move(node));
 		requireCompilerInvariant(insertResult.inserted, "Refined instantiation key collided with existing entry");
+		context.parseContext.refineInstantiationStorageScope(matchedSection, instantiationKey, *refinedInstantiationKey);
 	}
 	context.setExpressionValue(expr, context.lookupExpressionValue(expr));
+	if (!inst.inferring)
+		noteInferenceProduct(inst, context);
 	return true;
 }

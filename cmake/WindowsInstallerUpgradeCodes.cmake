@@ -5,6 +5,7 @@ function(dynlex_read_windows_installer_upgrade_codes metadata_path)
         )
     endif()
 
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metadata_path}")
     file(STRINGS "${metadata_path}" upgrade_code_records)
     foreach(upgrade_code_record IN LISTS upgrade_code_records)
         if(NOT upgrade_code_record MATCHES "^([a-z]+) ([A-F0-9-]+)$")

@@ -1,3 +1,5 @@
+> Historical implementation report. The current website uses DynLex UI; the HTML/Monaco/Vite implementation and its dependency tree have been retired. See [dynlex-website](https://github.com/OpenAEC-Foundation/dynlex-website) for current build and verification commands.
+
 The source migrations save **165,233 characters** across **792 `.dl` files**. Counts include spaces, tabs and LF newlines. The initial migration saved 54,675 characters; the first follow-up saved 3,653; the complete repository pass saves another 106,905. Implementation changes and new source additions between those snapshots are excluded. Documentation and embedded source snippets were also migrated and are excluded from this program-source total.
 
 The [per-file audit](syntax-sugar-savings.json) records before/after counts and hashes for each migration snapshot. Those historical hashes describe the measured rewrites. Its repository comparison is also a snapshot from before the CAD library moved to [dynlex-cadkernel](https://github.com/OpenAEC-Foundation/dynlex-cadkernel), not a measurement of the present tree.
@@ -97,7 +99,7 @@ The accepted follow-up forms are implemented:
 | Grouped addition | `add x to total ⏎ add y to total ⏎ add z to total` (44) | `add x, y and z to total` (23) | 21 |
 | Negative membership | `not (mode is one of x, y and z)` (31) | `mode is not one of x, y and z` (29) | 2 |
 
-`set x to 1. add 5` leaves `x` equal to `1` and makes `it` equal to `6`. Public assignment publishes a value copy; it does not turn the subject into an alias of the assignment target. Internal loop and formatting assignments do not publish their private counters or caches as the subject. Explicit `add 5 to x` still changes `x`.
+`set x to 1. add 5` leaves `x` equal to `1` and makes `it` equal to `6`. Public assignment publishes its writable destination. `add 5 to it` writes to that destination, while the one-argument `add 5` publishes a new computed sum. Internal loop and formatting assignments do not publish their private counters or caches as the subject. Explicit `add 5 to x` still changes `x`.
 
 Each grouping candidate infers its arguments in source order, allowing the left action to establish the subject and refine storage types before the right action uses them. A rejected candidate restores the type equations, variable metadata, constants, pointer facts and subject. Static typing of skipped conditional operands remains separate from their runtime execution.
 
@@ -107,7 +109,7 @@ Pointer-alias refinement now propagates structural type requirements through cop
 
 Pure evaluation keeps subjects in each function call frame. Pure type functions remain usable after local assignments, managed subject lifecycle effects remain impure, and recursive assignments can defer their subject until their value type is resolved.
 
-Assignment subjects retain managed value copies until their owning function ends. The lifecycle expectations include these copies; the array release-order test uses a 64-bit counter to hold the longer sequence without overflow.
+Subjects published from writable storage borrow that storage. Computed managed subjects own a value until cleanup in the publishing function.
 
 The initial complete verification found two lifecycle reachability crashes in filesystem operations and a changed negative-fixture diagnostic trace. The lifecycle collector now follows captured expressions through the existing binding resolver and their caller scopes. Unused replacement arguments remain outside the runtime graph. Both filesystem crash cases pass after that correction, and all 31 focused argument-pack/lifecycle fixtures pass. The CAD fixture still rejects the same incomplete NURBS surface layout; its expected notes reflect the runtime-driven inference path's extra grouping frame.
 
@@ -148,7 +150,7 @@ The backend now embeds the pinned LLD WebAssembly driver in both compilers. It l
 
 The new native-to-WebAssembly regressions cover first/shifted/empty literals, literal byte access, local arrays, managed heap strings and global string references at O0 and O2. All 12 cases pass, and all three path-library WebAssembly fixtures pass. The runtime filesystem/host tests and 13 toolchain tests also pass. The rebuilt browser compiler passes its complete smoke test, and all compiler/runtime deployment copies have been refreshed and hash-verified. The single-object linker is configured for one thread, matching single-threaded Web Workers; three consecutive calls through the embedded linker API pass. The clean complete native suite passes all 837 checks against the finished executable.
 
-The previously reported unsigned compile-time cache-key collision is also outside this change pending approval. Its cache encoder omits unsigned integer values, allowing distinct unsigned compile-time arguments to share a key.
+The previously reported unsigned compile-time cache-key collision was corrected with arbitrary-width integer support. Cache keys include unsigned values and each wide integer's complete value, width and signedness.
 
 The six oversized CAD entry points import 18 cohesive implementation modules covering topology, NURBS, sweeps, presspull, splitting and mesh operations. The largest module has 968 lines. All 315 original public function patterns are preserved; 49 shared helpers are explicit module interfaces, while 210 helpers remain file-local. The [module table](https://github.com/OpenAEC-Foundation/dynlex-cadkernel/blob/main/lib/bim/README.md) records the layout in the separate CAD repository. Thirteen focused O0 fixtures pass, covering the six original domains plus mass, silhouette, surfaces, wireframe, closed-face splitting, tapered extrusion and NURBS ownership. Structural checks confirm that each original executable source line moved exactly once.
 
@@ -156,7 +158,7 @@ Three pre-existing per-domain Rust comparison runners reference absent `probe.dl
 
 The existing browser-test cleanup kills its npm server process but leaves the Vite child running. The test server started for this verification was stopped explicitly. Updating that cleanup to terminate its whole process group is another proposed improvement.
 
-The IDE production build reports chunks larger than 500 kB. Splitting those bundles is another potential improvement. Superseded managed subject snapshots currently live until function exit; a future lifetime analysis could identify snapshots whose values are no longer used and reduce retained resources.
+The IDE production build reports chunks larger than 500 kB. Splitting those bundles is another potential improvement. Superseded computed managed subject snapshots currently live until function exit; a future lifetime analysis could identify snapshots whose values are no longer used and reduce retained resources.
 
 The Web smoke helper now checks each program's exit value as well as its output, including the import-free null-pointer regression. A wrong result therefore fails even when no output differs.
 

@@ -1,4 +1,5 @@
 #include "dynlexServer.h"
+#include "builtinSyntaxConfig.h"
 #include "codeLine.h"
 #include "compileTimeValue.h"
 #include "compiler.h"
@@ -15,7 +16,10 @@
 #include "sectionType.h"
 #include "semanticTokenBuilder.h"
 #include "semanticTokenDebug.h"
+#include "sourceExpressionFacts.h"
 #include "sourceFile.h"
+#include "sourceIdentity.h"
+#include "sourceStringLiterals.h"
 #include "variable.h"
 #include <algorithm>
 #include <cmath>
@@ -27,6 +31,8 @@
 using namespace std::literals;
 
 namespace lsp {
+
+#include "dynlexServerPackages.inl"
 
 static bool hasCompilationStage(const ParseContext *context, ParseContext::CompilationStage stage) {
 	return context && context->hasCompleted(stage);
@@ -66,6 +72,9 @@ DynLexServer::~DynLexServer() = default;
 
 InitializeResult DynLexServer::onInitialize(const InitializeParams &params) {
 	analysisProfiles = parseAnalysisProfiles(params.initializationOptions);
+	for (auto &[_, results] : analysisResults)
+		for (auto &result : results)
+			result.profileCurrent = false;
 	if (params.rootUri) {
 		workspaceRootPath = pathutil::toFilesystemPath(*params.rootUri);
 	} else {
@@ -101,9 +110,10 @@ void DynLexServer::onDidOpen(const DidOpenTextDocumentParams &params) {
 		return;
 	}
 
-	// If this file is already compiled as an import of a main document, skip —
-	// diagnostics are already published from the main document's compilation.
-	if (importedBy.contains(uri) && !importedBy[uri].empty()) {
+	// Refresh consumers against the newly available editor snapshot.
+	const std::string sourceKey = canonicalSourceKey(uri);
+	if (observedBy.contains(sourceKey) && !observedBy.at(sourceKey).empty()) {
+		recompileDependents(uri);
 		requestSemanticTokensRefresh();
 		return;
 	}
@@ -150,6 +160,8 @@ void DynLexServer::onDidClose(const DidCloseTextDocumentParams &params) {
 		publishDiagnostics(uri, {});
 
 	compiledDocuments.erase(uri);
+	analysisResults.erase(uri);
+	eraseImportTrackingForMain(observedBy, uri);
 	lockedLinesByUri.erase(uri);
 	for (auto cursorIt = activeCursors.begin(); cursorIt != activeCursors.end();) {
 		if (cursorIt->second.uri == uri) {
@@ -188,6 +200,7 @@ void DynLexServer::onDidClose(const DidCloseTextDocumentParams &params) {
 	}
 
 	LanguageServer::onDidClose(params);
+	recompileDependents(uri);
 	requestSemanticTokensRefresh();
 }
 
@@ -334,13 +347,55 @@ void DynLexServer::recompileMainDocument(const std::string &uri) {
 
 	ParseContexts contexts;
 	contexts.reserve(analysisProfiles.size());
-	for (const ParseContext::Options &analysisProfile : analysisProfiles) {
-		auto context = std::make_shared<ParseContext>();
-		context->options = analysisProfile;
-		context->fileSystem = std::make_unique<LspFileSystem>(compiledDocuments);
-		compile(uri, *context);
-		contexts.push_back(std::move(context));
+	std::vector<LspAnalysisResult> results;
+	const auto prior = analysisResults.find(uri);
+	size_t reused = 0;
+	size_t matcherComputations = 0, matcherHits = 0, matcherBytes = 0;
+	size_t uniqueGroupingTrialsSkipped = 0;
+	ParsedSyntaxResult syntax;
+	for (size_t index = 0; index < analysisProfiles.size(); index++) {
+		const LspAnalysisResult *previous =
+			prior != analysisResults.end() && index < prior->second.size() ? &prior->second[index] : nullptr;
+		auto result = analyzeLspDocument(uri, analysisProfiles[index], compiledDocuments, previous);
+		reused += result.reused;
+		matcherComputations += result.matcherComputations;
+		matcherHits += result.matcherHits;
+		matcherBytes += result.matcherBytes;
+		syntax.expressionsReused += result.syntax.expressionsReused;
+		syntax.expressionsParsed += result.syntax.expressionsParsed;
+		syntax.definitionsReused += result.syntax.definitionsReused;
+		syntax.temporaryReused += result.syntax.temporaryReused;
+		syntax.bytes += result.syntax.bytes;
+		if (!result.reused)
+			uniqueGroupingTrialsSkipped += result.context->uniqueGroupingTrialsSkipped;
+		contexts.push_back(result.context);
+		results.push_back(std::move(result));
 	}
+	eraseImportTrackingForMain(observedBy, uri);
+	for (const auto &result : results)
+		addAnalysisTrackingForMain(observedBy, uri, result);
+	analysisResults[uri] = std::move(results);
+	if (tracingEnabled())
+		sendNotification(
+			"window/logMessage",
+			Json{
+				{"type", 4},
+				{"message", "incremental-lsp: " + Json{
+													  {"main_uri", uri},
+													  {"contexts_evaluated", contexts.size() - reused},
+													  {"contexts_reused", reused},
+													  {"matcher_computations", matcherComputations},
+													  {"matcher_hits", matcherHits},
+													  {"matcher_bytes", matcherBytes},
+													  {"syntax_expressions_reused", syntax.expressionsReused},
+													  {"syntax_expression_parses", syntax.expressionsParsed},
+													  {"syntax_definitions_reused", syntax.definitionsReused},
+													  {"syntax_temporary_reused", syntax.temporaryReused},
+													  {"syntax_bytes", syntax.bytes},
+													  {"unique_grouping_trials_skipped", uniqueGroupingTrialsSkipped}
+												  }.dump()}
+			}
+		);
 
 	// Update the import graph from every target profile. Imports are available
 	// as soon as the ImportedFiles stage completes, even if a later stage fails.
@@ -387,26 +442,8 @@ void DynLexServer::recompileMainDocument(const std::string &uri) {
 }
 
 void DynLexServer::recompileDependents(const std::string &uri) {
-	if (isConfigDocumentUri(uri)) {
-		std::vector<std::string> dependentMainUris;
-		for (const auto &[mainUri, contexts] : parseContexts) {
-			const bool usesConfig = std::any_of(contexts.begin(), contexts.end(), [&](const auto &context) {
-				return !context->projectSyntaxConfigPath.empty() &&
-					   pathutil::toAbsoluteUri(context->projectSyntaxConfigPath) == uri;
-			});
-			if (usesConfig)
-				dependentMainUris.push_back(mainUri);
-		}
-		for (const std::string &mainUri : dependentMainUris)
-			recompileMainDocument(mainUri);
-		return;
-	}
-
-	if (parseContexts.contains(uri))
-		recompileMainDocument(uri);
-
-	auto it = importedBy.find(uri);
-	if (it == importedBy.end())
+	auto it = observedBy.find(canonicalSourceKey(uri));
+	if (it == observedBy.end())
 		return;
 
 	auto mainUris = it->second;
@@ -495,6 +532,7 @@ Diagnostic DynLexServer::convertDiagnostic(const ::Diagnostic &diag) const {
 			lspDiag.data = Json{{"quickFixes", quickFixes}};
 	}
 
+	addLibraryDiagnosticData(diag, lspDiag);
 	return lspDiag;
 }
 
@@ -513,11 +551,18 @@ CompletionList DynLexServer::onCompletion(const TextDocumentPositionParams &para
 		return {};
 	}
 	if (isConfigDocumentUri(params.textDocument.uri)) {
+		ParseContext configuration;
+		configuration.fileSystem = std::make_unique<LspFileSystem>(documents);
+		if (!initializeBuiltinSyntaxConfig(configuration)) {
+			configuration.printDiagnostics();
+			return {};
+		}
 		return editorCompletions(
-			*docIt->second, collectConfigCompletions(
-								*docIt->second, params.position.line,
-								byteColumn(docIt->second->getLine(params.position.line), params.position.character)
-							)
+			*docIt->second,
+			collectConfigCompletions(
+				*docIt->second, params.position.line,
+				byteColumn(docIt->second->getLine(params.position.line), params.position.character), configuration.builtinSyntax
+			)
 		);
 	}
 
@@ -632,11 +677,11 @@ static Section *findOwningVariableSection(Section *fromSection, VariableReferenc
 }
 
 static Section *findOwningVariableSectionAtSource(
-	ParseContext &context, const std::string &uri, int line, int character, VariableReference *targetDefinition,
+	ParseContext &context, const std::string &sourceKey, int line, int character, VariableReference *targetDefinition,
 	const std::string &name
 ) {
 	for (CodeLine *codeLine : context.codeLines) {
-		if (!codeLine || !codeLine->containsSourceLocation(uri, line, character))
+		if (!codeLine || !codeLine->containsCanonicalSourceLocation(sourceKey, line, character))
 			continue;
 		Section *owner = findOwningVariableSection(codeLine->section, targetDefinition, name);
 		if (owner)
@@ -648,8 +693,8 @@ static Section *findOwningVariableSectionAtSource(
 static bool sameSourceLocation(const SourceLocation &a, const SourceLocation &b) {
 	if (!a.sourceFile || !b.sourceFile)
 		return false;
-	return pathutil::toAbsoluteUri(a.sourceFile->uri) == pathutil::toAbsoluteUri(b.sourceFile->uri) &&
-		   a.sourceFileLineIndex == b.sourceFileLineIndex && a.column == b.column;
+	return a.sourceFile->canonicalPath == b.sourceFile->canonicalPath && a.sourceFileLineIndex == b.sourceFileLineIndex &&
+		   a.column == b.column;
 }
 
 static bool sameVariableDefinitionSource(VariableReference *a, VariableReference *b) {
@@ -690,8 +735,7 @@ findInstantiatedOwnerSectionForDefinition(ParseContext &context, VariableReferen
 				SourceLocation patternStart = patternDef->range.sourceStart();
 				if (!patternStart.sourceFile || !definitionStart.sourceFile)
 					continue;
-				if (pathutil::toAbsoluteUri(patternStart.sourceFile->uri) !=
-						pathutil::toAbsoluteUri(definitionStart.sourceFile->uri) ||
+				if (patternStart.sourceFile->canonicalPath != definitionStart.sourceFile->canonicalPath ||
 					patternStart.sourceFileLineIndex != definitionStart.sourceFileLineIndex) {
 					continue;
 				}
@@ -727,7 +771,11 @@ static Section *findBestSectionForVariableLookup(
 				stack.push_back(child);
 		}
 
-		Variable *candidateVariable = section->findVariable(name);
+		// A binding visible through an ancestor is not owned by this section.
+		auto binding = section->variables.find(name);
+		if (binding == section->variables.end())
+			continue;
+		Variable *candidateVariable = binding->second;
 		if (!candidateVariable || !candidateVariable->definition)
 			continue;
 		if (definition && !sameVariableDefinitionSource(candidateVariable->definition, definition))
@@ -750,8 +798,8 @@ static std::string makeSelectionKey(const ::Range &range) {
 	if (!start.sourceFile || !end.sourceFile)
 		return {};
 	std::ostringstream key;
-	key << pathutil::toAbsoluteUri(start.sourceFile->uri) << ':' << start.sourceFileLineIndex << ':' << start.column << '-'
-		<< end.sourceFileLineIndex << ':' << end.column;
+	key << pathutil::toAbsoluteUri(start.sourceFile->canonicalPath) << ':' << start.sourceFileLineIndex << ':' << start.column
+		<< '-' << end.sourceFileLineIndex << ':' << end.column;
 	return key.str();
 }
 
@@ -770,6 +818,10 @@ static std::string makeInstantiationSignature(const std::vector<DataType> &types
 }
 
 static std::string formatInstantiationKeyValue(const CompileTimeValue &value) {
+	if (const auto *integer = std::get_if<WideInteger>(&value))
+		return integer->toString();
+	if (const auto *integer = std::get_if<std::uint64_t>(&value))
+		return std::to_string(*integer);
 	if (const auto *integer = std::get_if<std::int64_t>(&value))
 		return std::to_string(*integer);
 	if (std::holds_alternative<MinimumSignedIntegerMagnitude>(value))

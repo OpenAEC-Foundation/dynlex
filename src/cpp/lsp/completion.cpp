@@ -7,6 +7,7 @@
 #include "pattern/pattern_tree/matchProgress.h"
 #include "pattern/pattern_tree/patternElement.h"
 #include "patternTreeNode.h"
+#include "sourceIdentity.h"
 #include "syntaxConfig.h"
 #include "variable.h"
 #include <algorithm>
@@ -186,11 +187,11 @@ std::string normalizeCompletionPatternPrefix(std::string_view prefix) {
 
 SourceFile *completionSourceFile(const CompletionContext &context) {
 	requireCompilerInvariant(context.parseContext != nullptr, "pattern completion requires a parse context");
-	const std::string requestedUri = pathutil::toAbsoluteUri(context.uri);
+	const std::string sourceKey = canonicalSourceKey(context.uri);
 	for (const auto &[ignoredPath, sourceFile] : context.parseContext->importedFiles) {
 		(void)ignoredPath;
 		requireCompilerInvariant(sourceFile != nullptr, "imported source map contains a null source file");
-		if (pathutil::toAbsoluteUri(sourceFile->uri) == requestedUri)
+		if (sourceFile->canonicalPath == sourceKey)
 			return sourceFile;
 	}
 	crashCompilerBug("completion source file is missing from the imported source map");
@@ -225,8 +226,7 @@ bool nodeHasVisibleDefinition(PatternTreeNode *node, const SourceFile &sourceFil
 	if (!node)
 		return false;
 	return std::any_of(
-		node->matchingDefinitions.begin(), node->matchingDefinitions.end(),
-		[&](const PatternDefinition *definition) {
+		node->matchingDefinitions.begin(), node->matchingDefinitions.end(), [&](const PatternDefinition *definition) {
 		requireCompilerInvariant(definition != nullptr, "pattern tree endpoint contains a null definition");
 		return isPatternDefinitionVisibleFromSource(*definition, sourceFile);
 	}
@@ -405,50 +405,29 @@ collectMatcherFrontierCandidates(const CompletionContext &context, SectionType s
 		MatchProgress current = std::move(queue.back());
 		queue.pop_back();
 
+		if (current.parents)
+			current.parents = current.parents->canonical();
+		if (current.completionToPublish) {
+			current.publishCompletion(storage, queue);
+			continue;
+		}
+
 		auto [memoizedState, inserted] = memoizedStates.try_emplace(current.controlState(), current.parents);
 		if (!inserted) {
-			std::vector<MatchProgress> resumedProgresses;
-			MatchParentAlternatives *canonicalParents = memoizedState->second;
-			MatchParentAlternatives *incomingParents = current.parents;
-			if (canonicalParents && incomingParents && canonicalParents != incomingParents) {
-				std::vector<const MatchProgress *> addedParents;
-				for (const MatchProgress *incomingParent : incomingParents->values) {
-					if (canonicalParents->addParent(incomingParent))
-						addedParents.push_back(incomingParent);
-				}
-				for (auto addedParent = addedParents.rbegin(); addedParent != addedParents.rend(); addedParent++) {
-					for (auto completion = canonicalParents->completedSubmatches.rbegin();
-						 completion != canonicalParents->completedSubmatches.rend(); completion++) {
-						resumedProgresses.push_back(MatchProgress::resumeParent(storage, **addedParent, *completion));
-					}
-				}
-			}
-			queue.insert(
-				queue.end(), std::make_move_iterator(resumedProgresses.begin()),
-				std::make_move_iterator(resumedProgresses.end())
-			);
+			current.mergeParents(storage, memoizedState->second, queue);
 			continue;
 		}
 
 		std::vector<PatternDefinition *> visibleDefinitions = current.visibleDefinitions();
 		MatchStep matchStep = current.step(storage, visibleDefinitions);
-		if (current.isSubmatchComplete(visibleDefinitions)) {
-			requireCompilerInvariant(matchStep.hasCompletedSubmatch, "completion matcher lost completed submatch data");
-			current.parents->addCompletion(std::move(matchStep.completedSubmatch));
-		}
 
 		bool sourceComplete = current.sourceElementIndex == reference.patternElements.size();
 		// A completed call can still have a longer overload, even when the matcher
 		// also resumes its parent or extends it as an operand of another call.
 		if (sourceComplete && subtreeHasVisibleDefinition(current.currentNode, *completionSourceFile(context))) {
 			size_t parentDepth = 0;
-			for (const MatchProgress *nested = &current; nested->parents;) {
-				requireCompilerInvariant(
-					!nested->parents->values.empty(), "completion matcher has a parent set without a parent"
-				);
-				nested = nested->parents->values.front();
+			for (const MatchProgress *nested = current.firstParent(); nested; nested = nested->firstParent())
 				parentDepth++;
-			}
 			candidates.push_back({
 				{current.currentNode, directMatchedVariables(current, storage)},
 				current.match.discoveredVariables.size(),

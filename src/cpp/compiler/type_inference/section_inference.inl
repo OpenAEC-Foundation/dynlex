@@ -4,6 +4,7 @@
 #include "operand_reordering.inl"
 #include "scopeRulesSection.h"
 #include "section_inference_helpers.inl"
+#include <chrono>
 #include <unordered_set>
 
 static bool inferStaticLoopIterations(
@@ -19,11 +20,22 @@ static bool inferSectionLineRange(
 	requireCompilerInvariant(!body || body->sourceSection == section, "active instantiated body does not match section");
 	InstantiatedSectionBody *savedInstantiatedBody = context.currentInstantiatedSectionBody;
 	context.currentInstantiatedSectionBody = body;
+	InferenceContext::DependencyOwner dependencyOwner{
+		section, context.dependencyReads.owner, body ? body->storageScope : nullptr
+	};
+	if ((context.parseContext.recordCallableLookup || context.parseContext.recordInferenceDependency) &&
+		(section == context.parseContext.mainSection || (section->type == SectionType::Function && !section->isFlex) ||
+		 section->type == SectionType::Retain || section->type == SectionType::Release))
+		context.dependencyReads.owner = &dependencyOwner;
 	struct InstantiatedBodyRestore {
 		InferenceContext &context;
 		InstantiatedSectionBody *savedBody;
-		~InstantiatedBodyRestore() { context.currentInstantiatedSectionBody = savedBody; }
-	} instantiatedBodyRestore{context, savedInstantiatedBody};
+		const InferenceContext::DependencyOwner *savedOwner;
+		~InstantiatedBodyRestore() {
+			context.currentInstantiatedSectionBody = savedBody;
+			context.dependencyReads.owner = savedOwner;
+		}
+	} instantiatedBodyRestore{context, savedInstantiatedBody, dependencyOwner.parent};
 	// The first valid inference determines operand ordering per code line. Later
 	// passes reuse the committed grouping stored on the line itself.
 	if (context.trial && context.trialJournal)
@@ -110,16 +122,21 @@ static bool inferSectionLineRange(
 	auto inferLineExpression = [&](CodeLine *line, Expression *&lineExpression) {
 		if (!lineExpression)
 			return true;
+		ScopedRecursiveInferenceObservation lineObservation(context, context.currentInstantiation);
+		observeCodeLineGrouping(line, context);
 		applyCodeLineGrouping(line, lineExpression, context);
 		bool alreadyOrdered = codeLineCanReuseGrouping(line, context);
-		bool ambiguityChecked = context.detectGroupingAmbiguity;
+		bool ambiguityChecked = !context.trial || context.detectGroupingAmbiguity;
 		if (!inferExpression(
 				lineExpression, context, alreadyOrdered, bindingFrameStack, section->type != SectionType::Replacement
 			)) {
 			context.typesValid = false;
 			return false;
 		}
-		commitCodeLineGrouping(line, lineExpression, context, ambiguityChecked);
+		// A recursive operand can leave more than one grouping provisional.
+		// Reconsider them once the owning body pass supplies its return type.
+		if (!lineObservation.observed())
+			commitCodeLineGrouping(line, lineExpression, context, ambiguityChecked);
 		bool finalReplacementValue = section->type == SectionType::Replacement && line == section->codeLines.back();
 		if (!finalReplacementValue && !consumeStatementMemoryFacts(lineExpression, context))
 			return false;
@@ -130,7 +147,7 @@ static bool inferSectionLineRange(
 	if (openingExpression && openingExpression->sectionOutcome.read().kind == Expression::SectionOutcome::Kind::Switch) {
 		struct SwitchBranch {
 			size_t lineIndex;
-			std::optional<std::int64_t> value;
+			std::optional<llvm::APInt> value;
 			bool isDefault;
 		};
 		auto entryConstants = context.currentVariableValues;
@@ -138,7 +155,7 @@ static bool inferSectionLineRange(
 		InferenceContext::SubjectState entrySubject = context.currentSubject;
 		std::vector<SwitchBranch> branches;
 		std::optional<size_t> defaultBranch;
-		std::unordered_set<std::int64_t> caseValues;
+		std::unordered_set<std::string> caseValues;
 		DataType selectorType = openingExpression->sectionOutcome.read().conditionType;
 		requireCompilerInvariant(selectorType.isInteger(), "inferred switch outcome has no integer selector type");
 		for (size_t index = 0; index < section->codeLines.size(); index++) {
@@ -156,9 +173,11 @@ static bool inferSectionLineRange(
 				return false;
 			}
 			bool isDefault = kind == Expression::SectionOutcome::Kind::DefaultCase;
-			std::optional<std::int64_t> caseValue;
+			std::optional<llvm::APInt> caseValue;
 			if (!isDefault) {
-				caseValue = getCompileTimeIntegerValue(lineExpression->sectionOutcome.read().conditionValue);
+				caseValue = getCompileTimeIntegerBits(
+					lineExpression->sectionOutcome.read().conditionValue, selectorType.numericSize * 8
+				);
 				if (!caseValue) {
 					context.fail(Diagnostic(
 						context.parseContext, Diagnostic::Level::Error, "case value must be constant integer",
@@ -166,7 +185,6 @@ static bool inferSectionLineRange(
 					));
 					return false;
 				}
-				caseValue = normalizeSignedIntegerToType(*caseValue, selectorType);
 			}
 			if (isDefault) {
 				if (defaultBranch) {
@@ -176,18 +194,17 @@ static bool inferSectionLineRange(
 					return false;
 				}
 				defaultBranch = branches.size();
-			} else if (!caseValues.insert(*caseValue).second) {
-				context.fail(Diagnostic(context.parseContext, Diagnostic::Level::Error, "duplicate case", lineExpression->range)
+			} else if (!caseValues.insert(WideInteger{*caseValue, true}.toString(16)).second) {
+				context.fail(
+					Diagnostic(context.parseContext, Diagnostic::Level::Error, "duplicate case", lineExpression->range)
 				);
 				return false;
 			}
 			branches.push_back({index, caseValue, isDefault});
 		}
 
-		std::optional<std::int64_t> selector =
-			getCompileTimeIntegerValue(openingExpression->sectionOutcome.read().conditionValue);
-		if (selector)
-			selector = normalizeSignedIntegerToType(*selector, selectorType);
+		auto selector =
+			getCompileTimeIntegerBits(openingExpression->sectionOutcome.read().conditionValue, selectorType.numericSize * 8);
 		bool selectionKnown = selector.has_value();
 		std::optional<size_t> selectedBranch;
 		if (selectionKnown) {
@@ -247,6 +264,12 @@ static bool inferSectionLineRange(
 	}
 
 	bool sectionFallsThrough = true;
+	auto rootCheckpoint = [&]() {
+		if (initializeSection && section == context.parseContext.mainSection && !context.trial &&
+			context.parseContext.inferenceProducts)
+			context.parseContext.inferenceProducts->rootCheckpoint();
+	};
+	rootCheckpoint();
 	for (size_t i = startLineIndex; i < section->codeLines.size(); i++) {
 		CodeLine *line = section->codeLines[i];
 		Expression *&lineExpression = body ? body->lineExpression(i) : line->expression;
@@ -373,6 +396,7 @@ static bool inferSectionLineRange(
 			mergeExecutionStates(context, branchConstantStates, branchAddressStates, branchSubjectStates);
 
 			i = chainEnd;
+			rootCheckpoint();
 			continue;
 		}
 		if (lineExpression && lineExpression->sectionOutcome.read().kind == Expression::SectionOutcome::Kind::Loop) {
@@ -386,10 +410,12 @@ static bool inferSectionLineRange(
 					return false;
 				}
 				lineExpression->executionFallsThrough = sectionFallsThrough;
+				rootCheckpoint();
 				break;
 			}
 			if (condition && !*condition) {
 				lineExpression->sectionBodyReachable = false;
+				rootCheckpoint();
 				continue;
 			}
 			bool loopFallsThrough = true;
@@ -400,6 +426,7 @@ static bool inferSectionLineRange(
 				sectionFallsThrough = false;
 				break;
 			}
+			rootCheckpoint();
 			continue;
 		}
 		bool openedSectionFallsThrough = true;
@@ -413,6 +440,7 @@ static bool inferSectionLineRange(
 			sectionFallsThrough = false;
 			break;
 		}
+		rootCheckpoint();
 	}
 	if (loopSection && context.staticLoopFrames.back().required) {
 		if (!inferStaticLoopIterations(
@@ -433,6 +461,15 @@ static bool inferSectionLineRange(
 			auto constantsAfterFirstIteration = context.currentVariableValues;
 			auto addressesAfterFirstIteration = context.currentAddressState;
 			auto subjectAfterFirstIteration = context.currentSubject;
+			// The exit state can exploit a guaranteed first iteration. Runtime
+			// body annotations must still describe that first entry as well as
+			// every later entry, including a later pass which returns.
+			auto runtimeConstants = constantsAtLoopEntry;
+			auto runtimeAddresses = addressesAtLoopEntry;
+			auto runtimeSubject = subjectAtLoopEntry;
+			auto annotatedConstants = constantsAtLoopEntry;
+			auto annotatedAddresses = addressesAtLoopEntry;
+			auto annotatedSubject = subjectAtLoopEntry;
 			const auto &baseConstants = firstIterationGuaranteed ? constantsAfterFirstIteration : constantsAtLoopEntry;
 			const auto &baseAddresses = firstIterationGuaranteed ? addressesAfterFirstIteration : addressesAtLoopEntry;
 			const auto &baseSubject = firstIterationGuaranteed ? subjectAfterFirstIteration : subjectAtLoopEntry;
@@ -456,6 +493,21 @@ static bool inferSectionLineRange(
 				auto constantsAtIterationEntry = context.currentVariableValues;
 				auto addressesAtIterationEntry = context.currentAddressState;
 				auto subjectAtIterationEntry = context.currentSubject;
+				if (firstIterationGuaranteed) {
+					mergeExecutionStates(
+						context, {runtimeConstants, constantsAtIterationEntry}, {runtimeAddresses, addressesAtIterationEntry},
+						{runtimeSubject, subjectAtIterationEntry}
+					);
+					runtimeConstants = context.currentVariableValues;
+					runtimeAddresses = context.currentAddressState;
+					runtimeSubject = context.currentSubject;
+					context.currentVariableValues = constantsAtIterationEntry;
+					context.currentAddressState = addressesAtIterationEntry;
+					context.currentSubject = subjectAtIterationEntry;
+				}
+				annotatedConstants = constantsAtIterationEntry;
+				annotatedAddresses = addressesAtIterationEntry;
+				annotatedSubject = subjectAtIterationEntry;
 				bool iterationFallsThrough = true;
 				if (!inferSectionLineRange(
 						section, body, openingExpression, context, bindingFrameStack, startLineIndex, false,
@@ -486,6 +538,20 @@ static bool inferSectionLineRange(
 			}
 			if (firstIterationGuaranteed && sectionFallsThrough)
 				openingExpression->sectionOutcome.write().conditionValue = {};
+			if (firstIterationGuaranteed && (runtimeConstants != annotatedConstants || runtimeAddresses != annotatedAddresses ||
+											 runtimeSubject != annotatedSubject)) {
+				InferenceExecutionSnapshot exitState(context);
+				context.currentVariableValues = std::move(runtimeConstants);
+				context.currentAddressState = std::move(runtimeAddresses);
+				context.currentSubject = runtimeSubject;
+				bool runtimeBodyFallsThrough = true;
+				if (!inferSectionLineRange(
+						section, body, openingExpression, context, bindingFrameStack, startLineIndex, false,
+						&runtimeBodyFallsThrough, false
+					))
+					return false;
+				exitState.restoreState(context);
+			}
 		}
 	}
 	if (fallsThrough)
@@ -510,32 +576,26 @@ static bool inferSection(
 #include "runtime_lifecycle_uses.inl"
 
 static bool inferManagedClassLifecycles(ParseContext &parseContext, InferenceContext &callerContext) {
-	std::vector<ClassSection *> classes;
-	std::function<void(Section *)> collectClasses = [&](Section *section) {
-		if (!section)
-			return;
-		if (section->type == SectionType::Class)
-			classes.push_back(static_cast<ClassSection *>(section));
-		for (Section *child : section->children)
-			collectClasses(child);
-	};
-	collectClasses(parseContext.mainSection);
-
-	for (ClassSection *classSection : classes) {
-		ClassDefinition *definition = classSection->classDefinition;
-		requireCompilerInvariant(definition != nullptr, "class section is missing its class definition");
-		if (static_cast<bool>(definition->retainSection) != static_cast<bool>(definition->releaseSection)) {
-			parseContext.diagnostics.push_back(Diagnostic(
-				parseContext, Diagnostic::Level::Error, "managed class requires both retain and release sections",
-				classSection->openingLine ? Range(classSection->openingLine, classSection->openingLine->patternText) : Range()
-			));
-			return false;
-		}
-	}
-
-	RuntimeLifecycleUses uses;
+	RuntimeLifecycleUses uses(callerContext);
 	uses.collectSection(parseContext.mainSection);
 	uses.collectExposedFunctions(parseContext.mainSection);
+	size_t replacementIndex = 0;
+	auto collectReplacements = [&]() {
+		if (parseContext.activateIncrementalReplacements)
+			parseContext.activateIncrementalReplacements();
+		for (; replacementIndex < parseContext.incrementalReplacementFunctions.size(); replacementIndex++) {
+			const auto &request = parseContext.incrementalReplacementFunctions[replacementIndex];
+			auto instantiation = request.section->instantiations.find(request.key);
+			requireCompilerInvariant(
+				instantiation != request.section->instantiations.end() && instantiation->second.valid,
+				"incremental replacement lost its inferred lifecycle root"
+			);
+			uses.collectInstantiation(instantiation->second);
+		}
+	};
+	collectReplacements();
+	if (!uses.valid)
+		return false;
 	for (size_t index = 0; index < uses.customTypes.size(); index++) {
 		DataType classType = uses.customTypes[index];
 		ClassDefinition &definition = *classType.classDefinition;
@@ -570,11 +630,21 @@ static bool inferManagedClassLifecycles(ParseContext &parseContext, InferenceCon
 			}
 			uses.collectInstantiation(instantiation->second);
 		}
+		collectReplacements();
 	}
-	return true;
+	return uses.valid;
 }
 
+#include "incremental_function_inference.inl"
+
 bool inferTypes(ParseContext &parseContext) {
+	auto stageStart = std::chrono::steady_clock::now();
+	size_t stageIndex = 0;
+	auto finishStage = [&]() {
+		parseContext.inferenceStageMilliseconds.at(stageIndex++) =
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stageStart).count();
+		stageStart = std::chrono::steady_clock::now();
+	};
 	ActiveTypeResolutionParseContextGuard typeResolutionGuard(parseContext);
 	struct ScopeRuleWarningEmission {
 		ParseContext &context;
@@ -582,8 +652,18 @@ bool inferTypes(ParseContext &parseContext) {
 	} scopeRuleWarningEmission{parseContext};
 	if (!inferDeclaredTypeConstraints(parseContext))
 		return false;
+	finishStage();
 	if (!validatePatternDefinitionConflicts(parseContext))
 		return false;
+	parseContext.compilationStage = ParseContext::CompilationStage::InferredConstraints;
+	finishStage();
+	if (parseContext.runIncrementalPreinference) {
+		auto inferRequest = [&](const ParseContext::IncrementalFunctionRequest &request) {
+			return inferIncrementalFunction(parseContext, request);
+		};
+		parseContext.runIncrementalPreinference(parseContext, inferRequest);
+	}
+	finishStage();
 	if (parseContext.options.noMain) {
 		for (CodeLine *line : parseContext.mainSection->codeLines) {
 			if (!line || !line->expression)
@@ -598,10 +678,25 @@ bool inferTypes(ParseContext &parseContext) {
 	InferenceContext context(parseContext);
 	context.currentVariableValues.clear();
 	context.currentAddressState = {};
-	if (!inferSection(parseContext.mainSection, nullptr, nullptr, context, {})) {
-		emitPendingInferenceFailure(context);
-		return false;
+	if (!parseContext.reuseRootExecution) {
+		size_t firstDiagnostic = parseContext.diagnostics.size();
+		if (!inferSection(parseContext.mainSection, nullptr, nullptr, context, {})) {
+			if (parseContext.inferenceProducts)
+				parseContext.rootGroupingProduct = captureGroupingProduct(context.groupingTrace, {});
+			emitPendingInferenceFailure(context);
+			return false;
+		}
+		if (parseContext.inferenceProducts)
+			parseContext.rootGroupingProduct = captureGroupingProduct(context.groupingTrace, {});
+		auto &rootDiagnostics = parseContext.deferredInferenceDiagnostics[{}];
+		validateVariableUsage(context, parseContext.mainSection, nullptr, {}, {});
+		for (size_t index = firstDiagnostic; index < parseContext.diagnostics.size(); index++) {
+			Diagnostic diagnostic = parseContext.diagnostics[index];
+			context.prepareDiagnostic(diagnostic);
+			rootDiagnostics.push_back(std::move(diagnostic));
+		}
 	}
+	finishStage();
 	std::function<bool(Section *)> inferExposedFunctions = [&](Section *section) {
 		if (!section)
 			return true;
@@ -632,6 +727,7 @@ bool inferTypes(ParseContext &parseContext) {
 		emitPendingInferenceFailure(context);
 		return false;
 	}
+	finishStage();
 
 	// Validate variables — all must have deduced types
 	// Skip definition body sections: their variables are inferred when the definition is instantiated/expanded.
@@ -656,7 +752,8 @@ bool inferTypes(ParseContext &parseContext) {
 			validateVariables(child);
 		}
 	};
-	validateVariables(parseContext.mainSection);
+	if (!parseContext.reuseRootExecution)
+		validateVariables(parseContext.mainSection);
 
 	// Validate non-flex functions have deduced return types
 	std::function<void(Section *)> validateReturnTypes = [&](Section *section) {
@@ -697,6 +794,7 @@ bool inferTypes(ParseContext &parseContext) {
 			validateReturnTypes(child);
 	};
 	validateReturnTypes(parseContext.mainSection);
+	finishStage();
 
 	return valid;
 }

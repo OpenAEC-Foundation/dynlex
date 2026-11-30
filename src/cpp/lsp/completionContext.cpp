@@ -1,8 +1,8 @@
 #include "codeLine.h"
 #include "completion.h"
 #include "parseContext.h"
-#include "pathUtils.h"
 #include "sourceFile.h"
+#include "sourceIdentity.h"
 #include <algorithm>
 #include <utility>
 
@@ -23,7 +23,7 @@ CompletionContext makeCompletionContext(
 	if (!parseContext)
 		return result;
 
-	const std::string requestedUri = pathutil::toAbsoluteUri(result.uri);
+	const std::string sourceKey = canonicalSourceKey(result.uri);
 	CodeLine *identityLine = nullptr;
 	CodeLine *transformedLine = nullptr;
 	const SourceSlice *activeSlice = nullptr;
@@ -32,14 +32,14 @@ CompletionContext makeCompletionContext(
 			continue;
 		if (line->hasIdentitySourceMapping()) {
 			if (!identityLine && line->sourceFile && line->sourceFileLineIndex == sourceLineIndex &&
-				pathutil::toAbsoluteUri(line->sourceFile->uri) == requestedUri)
+				line->sourceFile->canonicalPath == sourceKey)
 				identityLine = line;
 			continue;
 		}
 		for (const SourceSlice &slice : line->sourceSlices) {
 			if (slice.transformedStart == slice.transformedEnd || !slice.sourceFile ||
 				slice.sourceFileLineIndex != sourceLineIndex || slice.sourceColumnStart > sourceCharacter ||
-				pathutil::toAbsoluteUri(slice.sourceFile->uri) != requestedUri)
+				slice.sourceFile->canonicalPath != sourceKey)
 				continue;
 			if (!activeSlice || slice.sourceColumnStart > activeSlice->sourceColumnStart) {
 				transformedLine = line;

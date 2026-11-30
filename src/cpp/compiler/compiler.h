@@ -13,12 +13,15 @@ struct PatternDefinition;
 struct InferenceContext;
 
 bool compile(const std::string &path, ParseContext &context);
+bool compileBeforeTypeInference(const std::string &path, ParseContext &context);
+bool finishTypeInference(ParseContext &context);
 enum class SourceLoadPurpose { Compilation, Dependencies };
 bool loadSourceFiles(
 	const std::string &path, ParseContext &context, SourceLoadPurpose purpose = SourceLoadPurpose::Compilation
 );
 bool analyzeSections(ParseContext &context);
 bool resolvePatterns(ParseContext &context);
+bool definitionCouldMatchReference(const PatternDefinition &definition, const PatternReference &reference);
 bool validate(ParseContext &context);
 bool inferTypes(ParseContext &context);
 bool validatePatternDefinitionConflicts(ParseContext &context);
@@ -35,10 +38,16 @@ bool isInternalSourcePath(std::string_view path);
 void expandExpression(Expression *expr, Section *section);
 
 inline bool expandPendingTypeReferenceExpression(Expression *expr, Section *section) {
-	if (!expr || expr->kind != Expression::Kind::Pending || !section)
+	if (!expr || !section)
 		return false;
-	expandExpression(expr, section);
-	return true;
+	if (expr->kind == Expression::Kind::Pending) {
+		expandExpression(expr, section);
+		return true;
+	}
+	bool expanded = false;
+	for (Expression *argument : expr->arguments)
+		expanded = expandPendingTypeReferenceExpression(argument, section) || expanded;
+	return expanded;
 }
 
 // Intrinsic operator checking utilities
@@ -53,6 +62,8 @@ struct CallableFunctionMatch {
 	PatternDefinition *definition{};
 	size_t pathIndex{};
 };
+
+void recordInferenceRestoration(InferenceContext *context, Section *section, const InstantiationKey &key);
 
 struct CallableFunctionParameter {
 	std::string name;

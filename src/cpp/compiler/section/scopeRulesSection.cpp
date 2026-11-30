@@ -1,6 +1,7 @@
 #include "scopeRulesSection.h"
 #include "definitionSection.h"
 #include "parseContext.h"
+#include "patternReference.h"
 #include "syntaxConfig.h"
 #include <utility>
 #include <vector>
@@ -134,7 +135,14 @@ bool ScopeRulesSection::processLine(ParseContext &context, CodeLine *line) {
 	if (kinds.empty()) {
 		// Every other rule is an ordinary pattern, such as `numbers are 64 bit floating-point`.
 		line->expression = detectPatterns(context, Range(line, text), SectionType::Function);
-		return line->expression != nullptr;
+		if (!line->expression)
+			return false;
+		visitExpressionTree(line->expression, [](Expression *expression) {
+			if (expression->patternReference)
+				expression->patternReference->purpose = PatternReference::Purpose::TypeConstraint;
+			return false;
+		});
+		return true;
 	}
 
 	Range ruleRange(line, text);
@@ -147,7 +155,7 @@ bool ScopeRulesSection::processLine(ParseContext &context, CodeLine *line) {
 		if (slot) {
 			Diagnostic diagnostic(context, Diagnostic::Level::Error, "scope rule repeated", ruleRange, "rule", text);
 			diagnostic.relatedInfo.push_back(
-				{renderConfiguredMessage(syntax, "scope rule repeated", "related rule"), slot->range}
+				configuredRelatedInfo(context, ruleRange, "scope rule repeated", "related rule", slot->range)
 			);
 			context.addDiagnostic(std::move(diagnostic));
 			return false;
@@ -194,7 +202,7 @@ static bool applyDefinitionLocality(ParseContext &context, DefinitionSection *de
 			context, Diagnostic::Level::Error, "local modifier redundant", *localModifier, "modifier", syntax.localName
 		);
 		diagnostic.relatedInfo.push_back(
-			{renderConfiguredMessage(syntax, "local modifier redundant", "related rule"), rule->range}
+			configuredRelatedInfo(context, *localModifier, "local modifier redundant", "related rule", rule->range)
 		);
 		context.addDiagnostic(std::move(diagnostic));
 		return false;
@@ -205,7 +213,7 @@ static bool applyDefinitionLocality(ParseContext &context, DefinitionSection *de
 			syntax.publicName, "rule", rule->range.subString
 		);
 		diagnostic.relatedInfo.push_back(
-			{renderConfiguredMessage(syntax, "public modifier contradicts rule", "related rule"), rule->range}
+			configuredRelatedInfo(context, *publicModifier, "public modifier contradicts rule", "related rule", rule->range)
 		);
 		context.addDiagnostic(std::move(diagnostic));
 	}

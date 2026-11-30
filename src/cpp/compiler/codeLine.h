@@ -1,6 +1,9 @@
 #pragma once
+#include "groupingProduct.h"
 #include "groupingSnapshot.h"
 #include "patternElement.h"
+#include "sourceExpression.h"
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -74,12 +77,15 @@ struct CodeLine {
 	std::vector<PatternElement> patternElements;
 
 	// the expression tree for this code line (built during analysis)
-	Expression *expression{};
+	SourceExpression expression;
 	// Operand regrouping chosen for this code line. Once a valid grouping is
 	// known, later inference passes reuse it instead of searching again.
 	bool hasCommittedGrouping = false;
 	bool groupingAmbiguityChecked = false;
 	GroupingSnapshot committedGrouping;
+	GroupingState groupingState;
+	std::vector<Expression *> groupingSourceNodes;
+	std::optional<bool> groupingDependencyTracked;
 
 	// Mapping from transformed text back to original file locations.
 	std::vector<SourceSlice> sourceSlices;
@@ -89,7 +95,7 @@ struct CodeLine {
 	void setOwnedText(std::string text);
 	void appendSourceSlices(std::vector<SourceSlice> &target, size_t sourceStart, size_t sourceEnd, int transformedStart) const;
 	SourceLocation mapOffsetToSource(int offset, bool preferNextAtBoundary = false) const;
-	int mapSourceToOffset(const std::string &uri, int sourceLineIndex, int column) const;
-	bool containsSourceLocation(const std::string &uri, int sourceLineIndex, int column) const;
+	int mapCanonicalSourceToOffset(const std::string &sourceKey, int sourceLineIndex, int column) const;
+	bool containsCanonicalSourceLocation(const std::string &sourceKey, int sourceLineIndex, int column) const;
 	bool hasIdentitySourceMapping() const;
 };

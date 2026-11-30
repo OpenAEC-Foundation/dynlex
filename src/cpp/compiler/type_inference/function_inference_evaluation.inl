@@ -14,9 +14,12 @@ inferIntrinsicCompileTimeValue(Expression *expr, InferenceContext &context, cons
 		return {};
 	if (intrinsicKind(expr->intrinsicName) == IntrinsicKind::Return && expr->arguments.size() > 1)
 		return context.lookupExpressionValue(expr->arguments[1]);
-	if (intrinsicKind(expr->intrinsicName) == IntrinsicKind::Subject && expr->subjectSetter &&
-		expr->subjectSetter->arguments.size() > 1)
-		return context.lookupExpressionValue(expr->subjectSetter->arguments[1]);
+	if (intrinsicKind(expr->intrinsicName) == IntrinsicKind::Subject && expr->subjectSetter) {
+		if (Expression *place = expr->subjectSetter->subjectPlace)
+			return place->kind == Expression::Kind::Variable ? context.lookupKnownConstant(variableStorageKey(place))
+															 : CompileTimeValue{};
+		return context.lookupStoredExpressionValue(expr->subjectSetter->arguments.back());
+	}
 	return evaluatePureIntrinsicCompileTimeValue(expr, context.parseContext, [&](Expression *argumentExpression) {
 		return context.lookupExpressionValue(argumentExpression);
 	}, [&](Expression *expression) {
@@ -89,16 +92,43 @@ struct PureSectionFlexBodyExecutionFrame {
 
 struct PureExecutionState {
 	ParseContext &parseContext;
-	InferenceContext *inferenceContext{};
+	InferenceContext &inferenceContext;
 	size_t steps = 0;
 	size_t depth = 0;
 	std::vector<InstantiatedSectionBody *> activeBodies;
 	std::vector<PureSectionFlexBodyExecutionFrame> sectionFlexBodyFrames;
 	std::vector<Section *> activeFlexDefinitionStack;
 	std::vector<Section *> flexCallSiteSectionStack;
+	std::vector<InferenceReadOwner> valueReadOwners;
 
-	PureExecutionState(ParseContext &context, InferenceContext *inference)
+	PureExecutionState(ParseContext &context, InferenceContext &inference)
 		: parseContext(context), inferenceContext(inference) {}
+	void
+	recordValueRead(const Section &section, const std::optional<std::shared_ptr<const VariableStorageScope>> &scope) const {
+		if (valueReadOwners.empty()) {
+			inferenceContext.recordBodyRead(section, scope);
+			return;
+		}
+		if (const auto &record = parseContext.recordInferenceDependency) {
+			record(valueReadOwners.back(), section, scope);
+			if (inferenceContext.dependencyReads.constraintProbe)
+				record(
+					{.section = nullptr, .scope = {}, .constraintProbe = inferenceContext.dependencyReads.constraintProbe},
+					section, scope
+				);
+		}
+	}
+};
+
+struct ScopedPureValueReads {
+	PureExecutionState &state;
+	ScopedPureValueReads(
+		PureExecutionState &state, const Section *section, const std::shared_ptr<const VariableStorageScope> &scope
+	)
+		: state(state) {
+		state.valueReadOwners.push_back({.section = section, .scope = scope, .constraintProbe = {}});
+	}
+	~ScopedPureValueReads() { state.valueReadOwners.pop_back(); }
 };
 
 // Resource exhaustion unwinds the entire evaluator. Returning an unknown
@@ -206,16 +236,6 @@ static CompileTimeValue pureExecutionImmediateValue(Expression *expr) {
 	if (!expr)
 		return {};
 	switch (expr->kind) {
-	case Expression::Kind::Literal:
-		if (const auto *integer = std::get_if<std::int64_t>(&expr->literalValue))
-			return *integer;
-		if (const auto *minimumMagnitude = std::get_if<MinimumSignedIntegerMagnitude>(&expr->literalValue))
-			return *minimumMagnitude;
-		if (const auto *number = std::get_if<double>(&expr->literalValue))
-			return *number;
-		if (const auto *text = std::get_if<std::string>(&expr->literalValue))
-			return *text;
-		return {};
 	case Expression::Kind::Variable:
 		if (expr->variable) {
 			if (std::optional<CompileTimeValue> numericLiteral = parseCompileTimeNumericToken(expr->variable->name))
@@ -240,28 +260,54 @@ static CompileTimeValue pureExecutionImmediateValue(Expression *expr) {
 }
 
 static CompileTimeValue pureExecutionStoredValue(Expression *expr, const PureExecutionState &state) {
-	return state.inferenceContext ? state.inferenceContext->lookupExpressionValue(expr) : getExpressionCompileTimeValue(expr);
+	return state.inferenceContext.lookupExpressionValue(expr);
 }
+
+#include "pure_execution_body.inl"
 
 static CompileTimeValue executePureInstantiationReturnValue(
 	PureExecutionState &state, Section *section, Instantiation &instantiation,
 	const std::vector<std::pair<std::string, CompileTimeValue>> &argumentValues
 ) {
 	if (!section || instantiation.purity != InstantiationPurity::Pure || instantiation.inferring ||
-		instantiation.needsReinfer || !instantiation.valid || !instantiation.returnType.isDeduced())
+		instantiation.needsReinfer || !instantiation.valid || !instantiation.returnType.isDeduced() ||
+		instantiation.returnType.kind == DataType::Kind::Void)
 		return {};
+	requireCompilerInvariant(
+		static_cast<bool>(instantiation.storageScope), "pure execution encountered an instantiation without a unit scope"
+	);
+	state.recordValueRead(*section, instantiation.storageScope);
 	std::vector<CompileTimeValue> argumentValueKey = compileTimeArgumentValueVector(argumentValues);
+	std::optional<InferenceReadOwner> valueOwner;
+	if (!state.valueReadOwners.empty())
+		valueOwner = state.valueReadOwners.back();
+	auto observe = [&](const CompileTimeValue &value) {
+		if (const auto &record = state.parseContext.recordInferenceValue) {
+			auto emit = [&](const InferenceReadOwner &owner) {
+				record(owner, *section, instantiation.storageScope, argumentValueKey, value);
+			};
+			if (valueOwner)
+				emit(*valueOwner);
+			else
+				state.inferenceContext.recordDependencyRead(emit);
+		}
+	};
+	// An evaluation that cannot produce a portable result still consumes the
+	// body. Keep that dependency even if execution stops before returning.
+	observe({});
 	auto cachedIt = instantiation.pureReturnValuesByArguments.find(argumentValueKey);
-	if (cachedIt != instantiation.pureReturnValuesByArguments.end())
+	if (cachedIt != instantiation.pureReturnValuesByArguments.end()) {
+		observe(cachedIt->second);
 		return cachedIt->second;
+	}
+	if (!ensurePureExecutionBody(state, section, instantiation, argumentValues))
+		return {};
 	PureExecutionFrame frame;
 	frame.instantiation = &instantiation;
 	requireCompilerInvariant(
-		static_cast<bool>(instantiation.body), "pure execution encountered an instantiation without an inferred body"
-	);
-	requireCompilerInvariant(
 		instantiation.body->sourceSection == section, "pure execution encountered an instantiation body for another section"
 	);
+	ScopedPureValueReads valueReads(state, section, instantiation.storageScope);
 	for (const auto &[parameterName, value] : argumentValues) {
 		Variable *parameterVariable = findExecutionSectionVariable(section, parameterName);
 		if (!parameterVariable || !parameterVariable->definition)
@@ -282,9 +328,11 @@ static CompileTimeValue executePureInstantiationReturnValue(
 	});
 	if ((!executionResult.returned && !hasImplicitDefinitionValue) || !isCompileTimeKnown(executionResult.value))
 		return {};
-	if (state.inferenceContext && state.inferenceContext->trial && state.inferenceContext->trialJournal)
-		state.inferenceContext->trialJournal->recordInstantiationWrite(&instantiation);
+	if (state.inferenceContext.trial && state.inferenceContext.trialJournal)
+		state.inferenceContext.trialJournal->recordInstantiationWrite(&instantiation);
+	observe(executionResult.value);
 	instantiation.pureReturnValuesByArguments.emplace(std::move(argumentValueKey), executionResult.value);
+	instantiation.valueSummaryChanged = true;
 	return executionResult.value;
 }
 
@@ -304,7 +352,11 @@ static PureExpressionExecutionResult evaluatePureExpression(
 		return {immediateValue, false, {}};
 
 	switch (expr->kind) {
-	case Expression::Kind::Literal:
+	case Expression::Kind::Literal: {
+		CompileTimeValue value = pureExecutionStoredValue(expr, state);
+		requireCompilerInvariant(isCompileTimeKnown(value), "pure execution lost an inferred literal value");
+		return {value, false, {}};
+	}
 	case Expression::Kind::TypedPlaceholder:
 	case Expression::Kind::Pending:
 	case Expression::Kind::ArrayLiteral:
@@ -327,6 +379,16 @@ static PureExpressionExecutionResult evaluatePureExpression(
 			return {};
 		}
 		if (kind == IntrinsicKind::Subject) {
+			Expression *place = expr->subjectSetter->subjectPlace;
+			if (place) {
+				// The pure interpreter tracks variable slots but cannot load an indirect address.
+				if (place->kind != Expression::Kind::Variable)
+					return {};
+
+				CompileTimeValue value;
+				if (lookupPureExecutionLocalValue(frame, variableStorageKey(place), value))
+					return {value, false, {}};
+			}
 			auto value = frame.subjectValues.find(expr->subjectSetter);
 			requireCompilerInvariant(value != frame.subjectValues.end(), "pure subject read has no executed assignment");
 			return {value->second, false, {}};
@@ -344,7 +406,7 @@ static PureExpressionExecutionResult evaluatePureExpression(
 			valueResult.returned = true;
 			return valueResult;
 		}
-		if (kind == IntrinsicKind::Store) {
+		if (isVariableStoreIntrinsic(kind)) {
 			if (expr->arguments.size() <= 2)
 				crashCompilerBug("store intrinsic missing destination or value during pure execution");
 			Expression *destinationExpression =
@@ -353,6 +415,10 @@ static PureExpressionExecutionResult evaluatePureExpression(
 				evaluatePureExpression(expr->arguments[2], state, frame, bindingFrameStack);
 			if (valueResult.returned)
 				crashCompilerBug("store value evaluation returned unexpectedly during pure execution");
+			if (kind == IntrinsicKind::Assign)
+				frame.subjectValues[expr] = valueResult.value;
+			if (destinationExpression && destinationExpression->subjectSetter)
+				destinationExpression = destinationExpression->subjectSetter->subjectPlace;
 			if (!destinationExpression || destinationExpression->kind != Expression::Kind::Variable ||
 				!destinationExpression->variable) {
 				return {};
@@ -532,12 +598,12 @@ static PureExpressionExecutionResult executePureSection(
 		PureExpressionExecutionResult headerResult = evaluatePureExpression(openingExpression, state, frame, bindingFrameStack);
 		if (headerResult.returned)
 			crashCompilerBug("switch selector evaluation returned unexpectedly during pure execution");
-		std::optional<std::int64_t> selector = getCompileTimeIntegerValue(headerResult.sectionOutcome.read().conditionValue);
-		if (!selector)
-			return {};
 		DataType selectorType = headerResult.sectionOutcome.read().conditionType;
 		requireCompilerInvariant(selectorType.isInteger(), "pure switch selector has no integer type");
-		selector = normalizeSignedIntegerToType(*selector, selectorType);
+		auto selector =
+			getCompileTimeIntegerBits(headerResult.sectionOutcome.read().conditionValue, selectorType.numericSize * 8);
+		if (!selector)
+			return {};
 		ScopedPureActiveBody activeBody(state, body);
 		std::optional<size_t> defaultLineIndex;
 		for (size_t index = 0; index < section->codeLines.size(); index++) {
@@ -553,8 +619,9 @@ static PureExpressionExecutionResult executePureSection(
 				caseResult.sectionOutcome.read().kind == Expression::SectionOutcome::Kind::Case,
 				"pure switch execution encountered invalid case metadata"
 			);
-			std::optional<std::int64_t> caseValue = getCompileTimeIntegerValue(caseResult.sectionOutcome.read().conditionValue);
-			if (!caseValue || normalizeSignedIntegerToType(*caseValue, selectorType) != selector)
+			auto caseValue =
+				getCompileTimeIntegerBits(caseResult.sectionOutcome.read().conditionValue, selectorType.numericSize * 8);
+			if (caseValue != selector)
 				continue;
 			CodeLine *caseLine = section->codeLines[index];
 			InstantiatedSectionBody *caseBody = body->bodyForChild(caseLine->sectionOpening);
@@ -611,7 +678,7 @@ static CompileTimeValue evaluatePureFunctionCallReturnValue(
 	}, parameterBindings, argumentValues)) {
 		return {};
 	}
-	PureExecutionState executionState{context.parseContext, &context};
+	PureExecutionState executionState{context.parseContext, context};
 	try {
 		return executePureInstantiationReturnValue(executionState, section, instantiation, argumentValues);
 	} catch (const PureExecutionStopped &stopped) {
@@ -683,6 +750,21 @@ static Instantiation *ensureCallableFunctionInstantiationInferred(
 	} else
 		definition->callableInstantiation = &instantiation->second;
 	return &instantiation->second;
+}
+
+void recordInferenceRestoration(InferenceContext *context, Section *section, const InstantiationKey &key) {
+	if (context && context->trial && context->trialJournal)
+		context->trialJournal->recordSectionInstantiationWrite(section, key);
+}
+
+void recordInferenceClassRestoration(InferenceContext *context, ClassDefinition *definition) {
+	if (context && context->trial && context->trialJournal)
+		context->trialJournal->recordClassInstantiationAppend(definition);
+}
+
+void recordInferenceClassRequestRestoration(InferenceContext *context, ClassDefinition *definition, const std::string &key) {
+	if (context && context->trial && context->trialJournal)
+		context->trialJournal->classRequestInsertions.emplace_back(definition, key);
 }
 
 static CompileTimeValue

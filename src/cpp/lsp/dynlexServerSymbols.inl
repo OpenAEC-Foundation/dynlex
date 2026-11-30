@@ -25,6 +25,7 @@ static SymbolKind symbolKindForSection(SectionType type) {
 }
 
 std::vector<DocumentSymbol> DynLexServer::onDocumentSymbol(const DocumentSymbolParams &params) {
+	const std::string sourceKey = canonicalSourceKey(params.textDocument.uri);
 	if (isConfigDocumentUri(params.textDocument.uri))
 		return {};
 	ParseContext *context = findContextFor(params.textDocument.uri);
@@ -50,7 +51,7 @@ std::vector<DocumentSymbol> DynLexServer::onDocumentSymbol(const DocumentSymbolP
 			}
 		};
 		auto includeLine = [&](CodeLine *line) {
-			if (pathutil::toAbsoluteUri(line->sourceFile->uri) == params.textDocument.uri)
+			if (line->sourceFile->canonicalPath == sourceKey)
 				include(convertRange(::Range(line, line->rightTrimmedText)));
 		};
 		if (section->openingLine)
@@ -64,8 +65,7 @@ std::vector<DocumentSymbol> DynLexServer::onDocumentSymbol(const DocumentSymbolP
 		}
 		bool hasAuthoredDefinition = false;
 		for (PatternDefinition *def : section->patternDefinitions) {
-			if (!def->range.line || def->range.line->synthetic ||
-				pathutil::toAbsoluteUri(def->range.line->sourceFile->uri) != params.textDocument.uri)
+			if (!def->range.line || def->range.line->synthetic || def->range.line->sourceFile->canonicalPath != sourceKey)
 				continue;
 			DocumentSymbol symbol;
 			symbol.name = getPatternName(def);

@@ -1,77 +1,127 @@
 #include "incrementalCompilation.h"
+#include "bindingResolution.h"
+#include "cachedCbor.h"
+#include "classInstantiationRequest.h"
 #include "codegen/codegen.h"
+#include "codegen/debugTypeProducts.h"
+#include "codegen/llvmOutput.h"
 #include "codegen/native.h"
+#include "codegen/nativeLibraries.h"
+#include "codegen/targetOptions.h"
+#include "codegen/wasm.h"
+#include "compileTimeValue.h"
 #include "compiler.h"
+#include "conversionLookup.h"
+#include "dataSections.h"
+#include "expression.h"
+#include "expressionCapture.h"
+#include "incrementalCacheEntry.h"
+#include "incrementalClassRestoration.h"
+#include "incrementalDebugIR.h"
+#include "incrementalGraphCodec.h"
+#include "incrementalIRReuse.h"
+#include "incrementalMatcherCache.h"
+#include "incrementalModuleBitcode.h"
+#include "incrementalModulePartition.h"
+#include "incrementalUnitSelection.h"
+#include "inferenceFailure.h"
+#include "inferenceProductHooks.h"
 #include "lsp/fileSystem.h"
+#include "lsp/sourceFile.h"
+#include "numberScopeRules.h"
 #include "pathUtils.h"
+#include "patternTreeNode.h"
+#include "recordingFileSystem.h"
+#include "section.h"
+#include "section/classSection.h"
+#include "section/variable.h"
+#include "sectionIdentity.h"
+#include "sourceIdentity.h"
+#include "sourceLineIdentity.h"
+#include "sourcePreparation.h"
+#include "sourcePreprocessing.h"
+#include "sourceReferenceOrder.h"
+#include "sourceSyntax.h"
 #include "syntaxConfig.h"
+#include "validation.h"
+#include "variableBindings.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/AsmParser/Parser.h"
+#include "llvm/Analysis/ModuleSummaryAnalysis.h"
+#include "llvm/Analysis/ProfileSummaryInfo.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Mangler.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/LTO/LTO.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/Object/BuildID.h"
+#include "llvm/Object/ModuleSymbolTable.h"
 #include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/BLAKE3.h"
+#include "llvm/Support/Caching.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SHA256.h"
-#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/Threading.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
-#include "llvm/Transforms/Utils/SplitModule.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
+#include <chrono>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <queue>
+#include <set>
+#include <stack>
 #include <stdexcept>
-
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
 namespace {
-using Json = nlohmann::ordered_json;
+using Json = nlohmann::json;
 namespace fs = std::filesystem;
-constexpr std::string_view cacheHeader = "DynLex incremental cache v1\n";
-constexpr uintmax_t maximumEntryBytes = 256 * 1024 * 1024;
-constexpr uintmax_t maximumCacheBytes = 512 * 1024 * 1024;
-constexpr unsigned partitionCount = 32;
+constexpr uintmax_t maximumEntryBytes = IncrementalCacheEntry::maximumBytes;
+using Clock = std::chrono::steady_clock;
 
-std::string digest(std::string_view text) {
-	llvm::SHA256 hash;
-	hash.update(llvm::StringRef(text.data(), text.size()));
-	return llvm::toHex(hash.final(), true);
+double elapsedMilliseconds(Clock::time_point start) {
+	return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-std::string digestFile(const fs::path &path) {
-	std::ifstream input(path, std::ios::binary);
-	if (!input)
-		throw std::runtime_error("cannot read " + path.string());
-	llvm::SHA256 hash;
-	std::array<char, 65536> buffer;
-	while (input.read(buffer.data(), buffer.size()) || input.gcount())
-		hash.update(llvm::StringRef(buffer.data(), input.gcount()));
-	if (!input.eof())
-		throw std::runtime_error("failed reading " + path.string());
-	return llvm::toHex(hash.final(), true);
+#include "incrementalProjectionFields.inl"
+#include "incrementalWorkTimer.inl"
+
+double processCPUMilliseconds() {
+	llvm::sys::TimePoint<> elapsed;
+	std::chrono::nanoseconds user, system;
+	llvm::sys::Process::GetTimeUsage(elapsed, user, system);
+	return std::chrono::duration<double, std::milli>(user + system).count();
 }
 
-// Linker build IDs identify the complete linked compiler without hashing its
-// debug sections on every invocation. Formats without a build ID use the
-// exact executable content digest instead.
-std::string compilerBuildIdentity(const std::string &argv0) {
-	std::string executable = llvm::sys::fs::getMainExecutable(argv0.c_str(), reinterpret_cast<void *>(&compileIncrementally));
-	if (executable.empty())
-		throw std::runtime_error("cannot identify compiler executable");
-	auto object = llvm::object::ObjectFile::createObjectFile(executable);
-	if (!object)
-		throw std::runtime_error("cannot inspect compiler executable: " + llvm::toString(object.takeError()));
-	llvm::object::BuildIDRef buildId = llvm::object::getBuildID(object->getBinary());
-	if (!buildId.empty())
-		return "build-id:" + llvm::toHex(buildId, true);
-	return "sha256:" + digestFile(executable);
-}
+#include "incrementalCompilerIdentity.inl"
 
 std::string readFile(const fs::path &path) {
 	uintmax_t size = fs::file_size(path);
@@ -87,178 +137,136 @@ std::string readFile(const fs::path &path) {
 	return result;
 }
 
-std::optional<std::string> readEntry(const fs::path &path) {
+bool recordCacheAccess(const fs::path &path) {
 	std::error_code error;
-	if (!fs::exists(path, error)) {
-		if (error)
-			throw fs::filesystem_error("cannot inspect cache entry", path, error);
+	fs::last_write_time(path, fs::file_time_type::clock::now(), error);
+	if (error && error != std::errc::no_such_file_or_directory)
+		throw fs::filesystem_error("cannot record cache access", path, error);
+	return !error;
+}
+
+std::optional<std::string> readEntry(const fs::path &path) {
+	auto entry = IncrementalCacheEntry::open(path);
+	if (!entry)
 		return std::nullopt;
-	}
-	std::string entry;
-	try {
-		entry = readFile(path);
-	} catch (const fs::filesystem_error &exception) {
-		if (exception.code() == std::errc::no_such_file_or_directory)
-			return std::nullopt; // Another build may have evicted this entry.
-		throw;
-	}
-	const size_t payloadOffset = cacheHeader.size() + 65;
-	if (entry.size() < payloadOffset || !entry.starts_with(cacheHeader) || entry[payloadOffset - 1] != '\n' ||
-		digest(std::string_view(entry).substr(payloadOffset)) != entry.substr(cacheHeader.size(), 64))
-		throw std::runtime_error("corrupt cache entry: " + path.string());
-	return entry.substr(payloadOffset);
+	(void)recordCacheAccess(path);
+	return std::string(entry->payload());
 }
 
-void writeEntry(const fs::path &path, std::string_view payload) {
-	if (payload.size() + cacheHeader.size() + 65 > maximumEntryBytes)
-		throw std::runtime_error("cache entry exceeds the size limit: " + path.string());
-	llvm::SmallString<256> temporary;
-	int descriptor;
-	if (std::error_code error = llvm::sys::fs::createUniqueFile(path.string() + ".tmp-%%%%%%", descriptor, temporary))
-		throw fs::filesystem_error("cannot create cache entry", path, error);
-	llvm::raw_fd_ostream output(descriptor, true);
-	output << cacheHeader << digest(payload) << '\n' << payload;
-	output.close();
-	if (output.has_error()) {
-		std::error_code error = output.error();
-		output.clear_error();
-		llvm::sys::fs::remove(temporary);
-		throw fs::filesystem_error("cannot write cache entry", path, error);
+void writeEntry(const fs::path &path, std::string_view payload) { IncrementalCacheDirectory::current().publish(path, payload); }
+
+#include "incrementalProgramCache.inl"
+
+#include "incrementalDiagnosticCache.inl"
+#include "incrementalParsedExpressionCache.inl"
+#include "incrementalParserProductIndex.inl"
+#include "incrementalSourceLineCodec.inl"
+#include "incrementalSourcePreparation.inl"
+#include "incrementalSourceTransforms.inl"
+
+bool containsNestedDefinition(const Section &section) {
+	for (const Section *child : section.children) {
+		if (!child->patternDefinitions.empty() || containsNestedDefinition(*child))
+			return true;
 	}
-	if (std::error_code error = llvm::sys::fs::rename(temporary, path.string())) {
-		llvm::sys::fs::remove(temporary);
-		throw fs::filesystem_error("cannot publish cache entry", path, error);
-	}
+	return false;
 }
 
-Json observeFile(const std::string &path, lsp::SourceFile *file) {
-	if (!file)
-		return nullptr;
-	return Json{
-		{"content", digest(file->content)},
-		{"canonical", fs::canonical(pathutil::toFilesystemPath(path)).string()},
-		{"internal", file->isInternal}
-	};
-}
-
-std::string semanticSourceDigest(std::string_view content, std::string_view commentPrefix) {
-	std::string semantic;
-	semantic.reserve(content.size());
-	for (size_t start = 0; start < content.size();) {
-		size_t end = content.find('\n', start);
-		if (end == std::string_view::npos)
-			end = content.size();
-		std::string_view line = content.substr(start, end - start);
-		if (size_t comment = findCommentStart(line, commentPrefix); comment != std::string_view::npos)
-			line = line.substr(0, comment);
-		while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
-			line.remove_suffix(1);
-		if (!line.empty()) {
-			semantic.append(line);
-			semantic.push_back('\n');
-		}
-		start = end + (end < content.size());
+Json inactiveFunctionSections(const ParseContext &context, const std::map<std::string, Section *> &sections) {
+	// Generated bodies outside the merged source stream cannot mask any input.
+	std::unordered_set<const Section *> sourceOwners;
+	for (const CodeLine *line : context.codeLines) {
+		const Section *owner = line->section;
+		while (owner && sourceOwners.insert(owner).second)
+			owner = owner->parent;
 	}
-	return digest(semantic);
-}
-
-class RecordingFileSystem : public lsp::FileSystem {
-  public:
-	lsp::SourceFile *getFile(const std::string &path) override {
-		lsp::SourceFile *file = files.getFile(path);
-		observations[path] = observeFile(path, file);
-		return file;
-	}
-	lsp::SourceFile *cachedFile(const std::string &path) { return files.getFile(path); }
-	Json observations = Json::object();
-
-  private:
-	lsp::LocalFileSystem files;
-};
-
-void recordSemanticSources(Json &result, RecordingFileSystem &files, const ParseContext &context) {
-	result["comment_prefixes"] =
-		Json{{"builtin", context.builtinSyntax.commentPrefix}, {"project", context.projectSyntax.commentPrefix}};
-	result["config_paths"] = Json::array({context.builtinSyntaxConfigPath, context.projectSyntaxConfigPath});
-	for (auto &[path, observation] : result["files"].items()) {
-		if (observation.is_null() || fs::path(path).extension() != ".dl" || path == context.builtinSyntaxConfigPath ||
-			path == context.projectSyntaxConfigPath)
+	Json inactive = Json::object();
+	for (const auto &[path, section] : sections) {
+		if (section->type != SectionType::Function || section->patternDefinitions.empty() || section->isExposed ||
+			!section->instantiations.empty() || containsNestedDefinition(*section) || !sourceOwners.contains(section))
 			continue;
-		lsp::SourceFile *file = files.cachedFile(path);
-		if (!file)
-			throw std::runtime_error("recorded source disappeared: " + path);
-		const std::string &prefix =
-			file->isInternal ? context.builtinSyntax.commentPrefix : context.projectSyntax.commentPrefix;
-		observation["semantic"] = semanticSourceDigest(file->content, prefix);
+		// Snapshot capture removes owners consumed by inference, constraint
+		// probes or retained IR, including flexes with no native instantiation.
+		inactive[path] = sectionIdentity(*section);
 	}
+	return inactive;
 }
 
-bool observationsStillEquivalent(const Json &previous, RecordingFileSystem &files, const ParseContext::Options &options) {
-	std::vector<std::string> changedSources;
-	for (const auto &[path, observation] : previous.at("files").items()) {
-		Json current = observeFile(path, files.getFile(path));
-		Json rawObservation = observation;
-		if (rawObservation.is_object())
-			rawObservation.erase("semantic");
-		if (current == rawObservation)
-			continue;
-		if (current.is_null() || observation.is_null() || fs::path(path).extension() != ".dl" ||
-			!previous.contains("comment_prefixes") || !observation.contains("semantic"))
-			return false;
-		if (current.at("canonical") != observation.at("canonical") || current.at("internal") != observation.at("internal"))
-			return false;
-		changedSources.push_back(path);
-	}
-	if (changedSources.empty())
-		return true;
-	if (options.emitDebugInfo || options.traceExecution || !previous.at("diagnostics").get<std::string>().empty())
+#include "incrementalDeclarationCodec.inl"
+#include "incrementalResolvedDeclaration.inl"
+#include "incrementalSectionIdentity.inl"
+
+bool reusableCodegenSection(const Section &section) {
+	if (section.type == SectionType::Retain || section.type == SectionType::Release)
+		return !containsNestedDefinition(section);
+	return section.type == SectionType::Function && !section.patternDefinitions.empty() && !section.isFlex &&
+		   !containsNestedDefinition(section);
+}
+
+bool sourceProjectionsEqual(const Json &left, const Json &right);
+
+// These implementation fragments depend on declarations from earlier fragments.
+// clang-format off
+#include "incrementalFunctionMatches.inl"
+#include "incrementalMatcherTreeSignature.inl"
+#include "incrementalPrecedenceRules.inl"
+#include "incrementalDeclarationDigest.inl"
+#include "incrementalSourceProjection.inl"
+#include "incrementalInactiveProjection.inl"
+
+bool hasNoGlobalAccess(const Section *section);
+
+#include "incrementalFunctionProjection.inl"
+#include "incrementalExecutionProjection.inl"
+#include "incrementalClassificationLiterals.inl"
+#include "incrementalMatcherProjection.inl"
+// clang-format on
+
+#include "incrementalInferenceReads.inl"
+#include "incrementalSectionDependencies.inl"
+
+bool compatibleObservations(const Json &previous, const Json &current, const ParseContext &context);
+
+#include "incrementalRootBindings.inl"
+
+bool compatibleObservations(const Json &previous, const Json &current, const ParseContext &context) {
+	const Json &before = previous.at("files");
+	if (before.size() != current.size() ||
+		previous.at("syntax_structure") !=
+			Json::array({context.builtinSyntax.nonMessageIdentity, context.projectSyntax.nonMessageIdentity}))
 		return false;
-	const Json &configPaths = previous.at("config_paths");
-	const Json &prefixes = previous.at("comment_prefixes");
-	for (const std::string &path : changedSources) {
-		if (path == configPaths[0].get<std::string>() || path == configPaths[1].get<std::string>())
+	std::set<std::string> imported;
+	for (const auto &[canonical, _] : context.importedFiles)
+		imported.insert(canonical);
+	for (const auto &[path, observation] : before.items()) {
+		if (!current.contains(path))
 			return false;
-		lsp::SourceFile *file = files.cachedFile(path);
-		if (!file)
-			throw std::runtime_error("recorded source disappeared: " + path);
-		const std::string &prefix = file->isInternal ? prefixes.at("builtin").get_ref<const std::string &>()
-													 : prefixes.at("project").get_ref<const std::string &>();
-		if (semanticSourceDigest(file->content, prefix) != previous.at("files").at(path).at("semantic").get<std::string>())
+		Json old = observation;
+		if (old.is_object())
+			old.erase("semantic");
+		if (old == current.at(path))
+			continue;
+		if (!old.is_object() || !current.at(path).is_object() ||
+			!imported.contains(current.at(path).at("canonical").get<std::string>()))
+			return false;
+		old.erase("content");
+		Json now = current.at(path);
+		now.erase("content");
+		if (old != now)
 			return false;
 	}
 	return true;
 }
 
-Json optionIdentity(const ParseContext::Options &options) {
-	auto optionalBool = [](std::optional<bool> value) -> Json {
-		return value ? Json(*value) : Json(nullptr);
-	};
-	llvm::StringMap<bool> hostFeatures = llvm::sys::getHostCPUFeatures();
-	std::map<std::string, bool> sortedFeatures;
-	for (const auto &feature : hostFeatures)
-		sortedFeatures[feature.first().str()] = feature.second;
-	return Json{
-		{"input", options.inputPath},
-		{"cwd", fs::current_path().string()},
-		{"no_main", options.noMain},
-		{"optimization", options.optimizationLevel},
-		{"size", static_cast<int>(options.optimizationSize)},
-		{"fast_math", options.fastMath},
-		{"contract", static_cast<int>(options.floatingPointContract)},
-		{"vectorize", optionalBool(options.loopVectorization)},
-		{"slp", optionalBool(options.slpVectorization)},
-		{"unroll", optionalBool(options.loopUnrolling)},
-		{"cpu", options.targetCPU},
-		{"tune", options.targetTuneCPU},
-		{"features", options.targetFeatures},
-		{"explicit_target", options.hasExplicitTargetConfiguration},
-		{"debug", options.emitDebugInfo},
-		{"trace", options.traceExecution},
-		{"resolution_limit", options.maxResolutionIterations},
-		{"host_cpu", llvm::sys::getHostCPUName().str()},
-		{"host_features", sortedFeatures}
-	};
-}
+#include "incrementalDeferredMatchReplay.inl"
+#include "incrementalInactiveFunctionProjection.inl"
+#include "incrementalInitialParameterCounts.inl"
+// clang-format off
+#include "incrementalClassification.inl"
+// clang-format on
+#include "incrementalObservationReuse.inl"
+
+#include "incrementalOptions.inl"
 
 std::string renderModule(const llvm::Module &module) {
 	std::string result;
@@ -267,193 +275,677 @@ std::string renderModule(const llvm::Module &module) {
 	return result;
 }
 
-void trimCache(const fs::path &directory) {
-	struct Entry {
-		fs::path path;
-		uintmax_t size;
-		fs::file_time_type time;
-	};
-	std::vector<Entry> entries;
-	uintmax_t size = 0;
-	for (const auto &file : fs::directory_iterator(directory)) {
-		if (file.path().extension() != ".entry")
-			continue;
-		std::string name = file.path().stem().string();
-		size_t prefixLength = name.starts_with("object-") ? 7 : name.starts_with("program-") ? 8 : 0;
-		if (!prefixLength || name.size() != prefixLength + 64 ||
-			!std::all_of(name.begin() + prefixLength, name.end(), [](char character) {
-			return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
-		}))
-			continue;
-		std::error_code error;
-		uintmax_t entrySize = file.file_size(error);
-		if (error == std::errc::no_such_file_or_directory)
-			continue;
-		if (error)
-			throw fs::filesystem_error("cannot inspect cache size", file.path(), error);
-		auto time = file.last_write_time(error);
-		if (error == std::errc::no_such_file_or_directory)
-			continue;
-		if (error)
-			throw fs::filesystem_error("cannot inspect cache age", file.path(), error);
-		entries.push_back({file.path(), entrySize, time});
-		size += entrySize;
-	}
-	std::sort(entries.begin(), entries.end(), [](const Entry &left, const Entry &right) {
-		return left.time == right.time ? left.path < right.path : left.time < right.time;
-	});
-	for (const Entry &entry : entries) {
-		if (size <= maximumCacheBytes)
-			break;
-		fs::remove(entry.path);
-		size -= entry.size;
-	}
-}
+#include "incrementalLinkedOutput.inl"
 
-struct TemporaryObjects {
-	fs::path directory;
-	TemporaryObjects() {
-		llvm::SmallString<256> path;
-		if (std::error_code error = llvm::sys::fs::createUniqueDirectory("dynlex-incremental", path))
-			throw fs::filesystem_error("cannot create incremental build directory", error);
-		directory = path.str().str();
-	}
-	~TemporaryObjects() {
-		if (directory.empty())
-			return;
-		std::error_code error;
-		fs::remove_all(directory, error);
-		if (error)
-			std::cerr << "Failed to clean incremental build directory: " << error.message() << '\n';
-	}
-};
+// clang-format off: these fragments share declarations in this order.
+#include "incrementalNativeObjects.inl"
+#include "incrementalSourceScopes.inl"
+#include "incrementalVariableBindings.inl"
+#include "incrementalBodyDemand.inl"
+#include "incrementalInferenceSymbolDependencies.inl"
+#include "incrementalClassDependencies.inl"
+#include "incrementalInferenceSummaryStore.inl"
+#include "incrementalNativeLayout.inl"
+#include "incrementalNativeSymbols.inl"
+#include "incrementalNativeDependencies.inl"
+#include "incrementalCompilationPartitions.inl"
+#include "incrementalClassIdentityPaths.inl"
+#include "incrementalConstraintValue.inl"
+#include "incrementalInferenceTypes.inl"
+#include "incrementalInferenceIdentities.inl"
+#include "incrementalOptimizationInputs.inl"
+#include "incrementalOptimization.inl"
+#include "incrementalLLVMArtifact.inl"
+#include "incrementalOptimizedNativeUnits.inl"
+#include "incrementalInferenceValues.inl"
+#include "incrementalInferenceKeys.inl"
+#include "incrementalInferenceEffects.inl"
+#include "incrementalInferenceDeclarations.inl"
+#include "incrementalInferenceGlobalInputs.inl"
+#include "incrementalInferenceParameterState.inl"
+#include "incrementalClassRequests.inl"
+#include "incrementalClassInstantiations.inl"
+#include "incrementalInferenceClassSnapshot.inl"
+#include "incrementalBodySources.inl"
+#include "incrementalInferenceDiagnostics.inl"
+#include "incrementalInferenceFailure.inl"
+#include "incrementalValidation.inl"
+#include "incrementalBodySchema.inl"
+#include "incrementalBodyReferences.inl"
+#include "incrementalBodyWriter.inl"
+#include "incrementalBodyReader.inl"
+#include "incrementalGroupingProducts.inl"
+#include "incrementalInferenceReuse.inl"
+#include "incrementalInferenceProducts.inl"
 
-struct BuildStatistics {
-	bool reusedFrontend = false;
-	size_t reusedObjects = 0;
-	size_t builtObjects = 0;
-};
+#include "incrementalInferenceUnitInputs.inl"
+#include "incrementalInferenceUnitGraph.inl"
+#include "incrementalDependencyGraph.inl"
+#include "incrementalConstraintProbeReuse.inl"
+#include "incrementalConstraintState.inl"
+#include "incrementalInferenceUnitCheck.inl"
+#include "incrementalRootExecution.inl"
+#include "incrementalGlobalTypeProducers.inl"
+#include "incrementalInferenceController.inl"
+#include "incrementalInferenceState.inl"
+// clang-format on
 
-bool emitPartitions(
-	ParseContext &context, const fs::path &directory, const std::string &compilerIdentity, const Json &options,
-	const std::vector<std::string> &libraries, BuildStatistics &statistics
-) {
-	TemporaryObjects temporary;
-	std::vector<std::string> objects;
-	std::string prefix = "__dynlex_" + digest(fs::absolute(context.options.inputPath).lexically_normal().string()) + "_";
-	for (llvm::GlobalValue &value : context.llvmModule->global_values()) {
-		if (value.hasLocalLinkage())
-			value.setName(prefix + value.getName().str());
-	}
-	bool success = true;
-	llvm::SplitModule(*context.llvmModule, partitionCount, [&](std::unique_ptr<llvm::Module> part) {
-		if (!success)
-			return;
-		bool hasDefinition =
-			std::any_of(part->global_values().begin(), part->global_values().end(), [](const llvm::GlobalValue &value) {
-			return !value.isDeclaration();
-		});
-		if (!hasDefinition && part->getModuleInlineAsm().empty())
-			return;
-		llvm::ModuleAnalysisManager analyses;
-		llvm::StripDeadPrototypesPass().run(*part, analyses);
-		std::string ir = renderModule(*part);
-		std::string key = digest(compilerIdentity + options.dump() + ir);
-		fs::path entry = directory / ("object-" + key + ".entry");
-		fs::path object = temporary.directory / (std::to_string(objects.size()) + ".o");
-		if (std::optional<std::string> cached = readEntry(entry)) {
-			std::ofstream output(object, std::ios::binary);
-			output.write(cached->data(), cached->size());
-			output.close();
-			if (!output)
-				throw std::runtime_error("cannot materialize cached object: " + object.string());
-			statistics.reusedObjects++;
-		} else {
-			if (!emitNativeObjectModule(context, *part, object.string())) {
-				success = false;
-				return;
-			}
-			writeEntry(entry, readFile(object));
-			statistics.builtObjects++;
-		}
-		objects.push_back(object.string());
-	});
-	bool linked = success && emitNativeExecutableWithObjects(context, objects, libraries);
-	fs::remove_all(temporary.directory);
-	temporary.directory.clear();
-	return linked;
-}
+#include "incrementalStatisticsReport.inl"
 } // namespace
 
 bool compileIncrementally(
 	ParseContext &context, const std::string &cacheDirectory, const std::string &compilerPath, bool showStatistics
 ) {
 	try {
+		auto compileStart = Clock::now();
 		fs::path directory = fs::absolute(cacheDirectory) / "native-v1";
-		fs::create_directories(directory);
+		IncrementalCacheDirectory storage(directory);
 		std::string compilerIdentity = compilerBuildIdentity(compilerPath);
 		Json options = optionIdentity(context.options);
-		fs::path programEntry = directory / ("program-" + digest(compilerIdentity + options.dump()) + ".entry");
+		std::string programKey = digest(compilerIdentity + options.dump());
+		fs::path programEntry = directory / ("program-" + programKey + ".entry");
+		fs::path failedEntry = directory / ("errors-" + programKey + ".entry");
+		fs::path parserIndexEntry = directory / (std::string(parserIndexPrefix) + programKey + ".entry");
 		auto files = std::make_unique<RecordingFileSystem>();
 		RecordingFileSystem *recording = files.get();
 		context.fileSystem = std::move(files);
 		BuildStatistics statistics;
+		statistics.measureDependencyGraph = showStatistics;
+		statistics.measureInferenceQueries = showStatistics;
+		InferenceSummaryStore summaryStore(directory, statistics);
+		statistics.cacheDirectory = directory.string();
+		statistics.cacheEntry = programEntry.string();
+		statistics.parserIndexEntry = parserIndexEntry.string();
 		bool success = false;
 		std::optional<Json> previous;
-		if (auto cached = readEntry(programEntry)) {
-			previous = Json::parse(*cached);
-			if (!observationsStillEquivalent(*previous, *recording, context.options))
-				previous.reset();
-		}
-		if (previous) {
-			statistics.reusedFrontend = true;
+		ProgramPayloads retainedPayloads;
+		std::optional<Json> previousFailure;
+		bool reusePreviousFrontend = false;
+		bool reuseFailedFrontend = false;
+		bool configOnlyChange = false;
+		std::string cachedDiagnostics;
+		std::string previousMatches;
+		std::string previousMatcherKey;
+		if (auto cached = readEntry(failedEntry)) {
+			previousFailure = Json::parse(*cached);
+			if (const auto &state = previousFailure->at("inference_state"); !state.is_null())
+				summaryStore.observe(
+					state.at("inference_summary_keys"), state.at("inference_body_keys"), state.at("inference_class_keys")
+				);
 			if (!initializeSyntaxConfigs(context, context.options.inputPath))
 				return false;
-			if (!previous->contains("comment_prefixes")) {
-				recordSemanticSources(*previous, *recording, context);
-				writeEntry(programEntry, previous->dump());
-			}
-			context.llvmContext = new llvm::LLVMContext();
-			llvm::SMDiagnostic diagnostic;
-			std::unique_ptr<llvm::Module> module =
-				llvm::parseAssemblyString(previous->at("ir").get<std::string>(), diagnostic, *context.llvmContext);
-			if (!module || llvm::verifyModule(*module))
-				throw std::runtime_error("invalid cached LLVM IR: " + programEntry.string());
-			module->setModuleIdentifier(previous->at("module_id").get<std::string>());
-			context.llvmModule = module.release();
-			std::string error;
-			context.targetMachine = createNativeTargetMachine(context, error);
-			if (!context.targetMachine)
-				throw std::runtime_error(error);
-			std::vector<std::string> libraries = previous->at("libraries").get<std::vector<std::string>>();
-			context.requiredLibraries.insert(libraries.begin(), libraries.end());
-			std::cerr << previous->at("diagnostics").get<std::string>();
-			success = emitPartitions(context, directory, compilerIdentity, options, libraries, statistics);
-		} else {
-			recording->observations = Json::object();
-			if (compile(context.options.inputPath, context)) {
-				success = generateCode(context, [&](ParseContext &compiled) {
-					std::vector<std::string> libraries(compiled.requiredLibraries.begin(), compiled.requiredLibraries.end());
-					std::string diagnostics;
-					for (const Diagnostic &diagnostic : compiled.diagnostics)
-						diagnostics += diagnostic.toString() + "\n";
-					Json result{
-						{"files", recording->observations},
-						{"ir", renderModule(*compiled.llvmModule)},
-						{"module_id", compiled.llvmModule->getModuleIdentifier()},
-						{"libraries", libraries},
-						{"diagnostics", diagnostics}
-					};
-					recordSemanticSources(result, *recording, compiled);
-					writeEntry(programEntry, result.dump());
-					return emitPartitions(compiled, directory, compilerIdentity, options, libraries, statistics);
-				});
+			reuseFailedFrontend =
+				observationsStillEquivalent(*previousFailure, *recording, context, cachedDiagnostics, configOnlyChange);
+			if (!reuseFailedFrontend)
+				previousMatcherKey = previousFailure->at("matcher_key").get<std::string>();
+		}
+		if (!reuseFailedFrontend) {
+			if (auto cached = readProgramManifest(programEntry, retainedPayloads)) {
+				summaryStore.observe(
+					cached->at("inference_summary_keys"), cached->at("inference_body_keys"), cached->at("inference_class_keys")
+				);
+				previous = std::move(*cached);
+				if (!previousFailure && !initializeSyntaxConfigs(context, context.options.inputPath))
+					return false;
+				reusePreviousFrontend =
+					observationsStillEquivalent(*previous, *recording, context, cachedDiagnostics, configOnlyChange);
+				if (!reusePreviousFrontend && previousMatcherKey.empty())
+					previousMatcherKey = previous->at("matcher_key").get<std::string>();
 			}
 		}
-		trimCache(directory);
+		if (previous && context.options.emitLLVM)
+			statistics.llvmOutputKey = previous->at("llvm_output_key").get<std::string>();
+		statistics.cacheLoadMilliseconds = elapsedMilliseconds(compileStart);
+		if (reuseFailedFrontend) {
+			statistics.reusedFrontend = true;
+			std::cerr << cachedDiagnostics;
+			if (configOnlyChange) {
+				(*previousFailure)["files"] = recording->observations;
+				(*previousFailure)["diagnostics"] = cachedDiagnostics;
+				recordSemanticSources(*previousFailure, *recording, context);
+				writeEntry(failedEntry, previousFailure->dump());
+			}
+		} else if (reusePreviousFrontend) {
+			statistics.reusedFrontend = true;
+			std::cerr << cachedDiagnostics;
+			if (compilerOutputUnchanged(context, *previous)) {
+				success = true;
+				statistics.objectKeys = previous->at("object_keys").get<std::vector<std::string>>();
+			} else {
+				std::vector<std::string> libraries = previous->at("libraries").get<std::vector<std::string>>();
+				context.requiredLibraries.insert(libraries.begin(), libraries.end());
+				success = restoreCompilerOutput(
+					context, directory, retainedPayloads, programEntry, compilerIdentity, options, libraries, statistics,
+					*previous, false, true
+				);
+			}
+			if (success &&
+				(configOnlyChange || !statistics.nativeUnits.is_null() || !compilerOutputUnchanged(context, *previous))) {
+				Json result = *previous;
+				recordCompilerOutput(result, statistics, &*previous);
+				result["compiler_output"] = compilerOutputIdentity(context);
+				if (configOnlyChange) {
+					result["files"] = recording->observations;
+					result["diagnostics"] = cachedDiagnostics;
+					recordSemanticSources(result, *recording, context);
+				}
+				writeProgramEntry(programEntry, std::move(result), &*previous);
+			}
+		} else {
+			if (previous) {
+				auto payloadStart = Clock::now();
+				statistics.cachePayloadsLoaded += hydrateProgramField(*previous, retainedPayloads, "all_function_projection");
+				statistics.cachePayloadLoadMilliseconds += elapsedMilliseconds(payloadStart);
+			}
+			const Json *frontendState = selectFrontendReuseState(
+				previous ? &*previous : nullptr, previousFailure ? &*previousFailure : nullptr, directory, retainedPayloads,
+				statistics
+			);
+			auto restoreStart = Clock::now();
+			recording->observations = Json::object();
+			if (!previousMatcherKey.empty()) {
+				fs::path matcherEntry = directory / ("matcher-" + previousMatcherKey + ".entry");
+				if (auto cached = readEntry(matcherEntry)) {
+					if (digest(*cached) != previousMatcherKey)
+						throw std::runtime_error("corrupt matcher cache entry: " + matcherEntry.string());
+					previousMatches = std::move(*cached);
+				}
+			}
+			ParserProductIndex parserIndex(directory, parserIndexEntry);
+			std::string previousParsedExpressions = parserIndex.load();
+			IncrementalParsedExpressionCache parserCache(context, previousParsedExpressions);
+			IncrementalSourcePreparation sourcePreparation(context, parserCache, *recording);
+			IncrementalSourceTransforms sourceTransforms(context, parserCache, *recording, showStatistics);
+			context.deferParsedLine = [&](Section *section, CodeLine *line, SectionType type) {
+				return parserCache.defer(section, line, type);
+			};
+			context.reuseParsedExpression = [&](Section *section, Range range, SectionType patternType,
+												bool registerReferences) {
+				return parserCache.reuse(section, range, patternType, registerReferences);
+			};
+			context.recordParsedExpression = [&](Range range, SectionType patternType, bool registerReferences,
+												 const Expression *expression) {
+				parserCache.record(range, patternType, registerReferences, expression);
+			};
+			context.retainParsedTemporaryExpression = [&](Range range, SectionType patternType) {
+				parserCache.retainTemporary(range, patternType);
+			};
+			context.reuseParsedDefinition = [&](Range range, std::vector<DefinitionPatternElement> &elements) {
+				return parserCache.reuseDefinition(range, elements);
+			};
+			context.recordParsedDefinition = [&](Range range, const std::vector<DefinitionPatternElement> &elements) {
+				parserCache.recordDefinition(range, elements);
+			};
+			IncrementalMatcherCache matcherCache(context, previousMatches, [&](std::string_view key) {
+				return readEntry(directory / ("matcher-segment-" + std::string(key) + ".entry"));
+			});
+#include "incrementalFrontendSetup.inl"
+			statistics.cacheRestoreMilliseconds = elapsedMilliseconds(restoreStart);
+			auto saveMatcher = [&](IncrementalMatcherCache::SnapshotScope scope) {
+				auto saveStart = Clock::now();
+				auto phaseStart = saveStart;
+				double phaseCPU = processCPUMilliseconds();
+				auto recordPhase = [&](double &wall, double &cpu) {
+					wall += elapsedMilliseconds(phaseStart);
+					cpu += processCPUMilliseconds() - phaseCPU;
+					phaseStart = Clock::now();
+					phaseCPU = processCPUMilliseconds();
+				};
+				auto snapshot = matcherCache.snapshot(scope);
+				const std::string &payload = snapshot.index;
+				statistics.matcherSnapshotBytes += payload.size();
+				for (const auto &[key, bytes] : snapshot.segments)
+					statistics.matcherSnapshotBytes += bytes.size();
+				statistics.matcherStorage = matcherCache.storageStatistics();
+				recordPhase(statistics.matcherSerializeMilliseconds, statistics.matcherSerializeCPUMilliseconds);
+				std::string key = digest(payload);
+				recordPhase(statistics.matcherDigestMilliseconds, statistics.matcherDigestCPUMilliseconds);
+				for (const auto &[segmentKey, bytes] : snapshot.segments)
+					writeEntry(directory / ("matcher-segment-" + segmentKey + ".entry"), bytes);
+				writeEntry(directory / ("matcher-" + key + ".entry"), payload);
+				recordPhase(statistics.matcherStoreMilliseconds, statistics.matcherStoreCPUMilliseconds);
+				statistics.matcherSnapshotMilliseconds += elapsedMilliseconds(saveStart);
+				return key;
+			};
+			IncrementalSourceScopes sourceScopes(context);
+			IncrementalVariableBindings bindings(
+				context, matcherCache, statistics, sourceScopes, initialMatcherProjection, previous ? &*previous : nullptr,
+				previousFailure ? &*previousFailure : nullptr
+			);
+			IncrementalValidation validation(context, statistics, sourceScopes, [&]() {
+				Json records = Json::object();
+				if (previous) {
+					auto start = Clock::now();
+					statistics.cachePayloadsLoaded += hydrateProgramField(*previous, retainedPayloads, "validation_units");
+					statistics.cachePayloadLoadMilliseconds += elapsedMilliseconds(start);
+					records = previous->at("validation_units");
+				}
+				if (previousFailure)
+					for (const auto &[path, record] : previousFailure->at("validation_units").items())
+						records[path] = record;
+				return records;
+			});
+			auto stageStart = Clock::now();
+			bool compiled = compileBeforeTypeInference(context.options.inputPath, context, [&]() {
+				return validation.run();
+			});
+			statistics.frontendMilliseconds = elapsedMilliseconds(stageStart);
+			std::map<std::string, Section *> sections;
+			std::string finalMatcherTree;
+			if (compiled) {
+				sections = sourceScopes.canonical();
+				finalMatcherTree = matcherTreeSignature(context);
+				matcherPaths.retain(finalMatcherTree, context);
+			}
+			std::string frontendDiagnosticText;
+			std::set<std::string> frontendDiagnosticSources;
+			Json frontendDiagnosticRecords =
+				compiled ? captureCachedDiagnostics(context, frontendDiagnosticText, frontendDiagnosticSources) : Json::array();
+			Json frontendDiagnosticUnits = captureFrontendDiagnosticUnits(context);
+			Json inactiveProjection;
+			const bool compatibleFrontendSyntax =
+				compiled && frontendState && compatibleObservations(*frontendState, recording->observations, context);
+			ResolvedDeclarationUnits declarationUnits(
+				sections, frontendState ? &frontendState->at("all_function_projection") : nullptr,
+				statistics.declarationProjection
+			);
+			stageStart = Clock::now();
+			bool reuseTypeInference = compiled && previous &&
+									  canReuseInactiveBodies(
+										  *previous, recording->observations, context, sections, declarationUnits,
+										  frontendDiagnosticRecords, inactiveProjection, &statistics.sourceProjectionWork
+									  );
+			statistics.inactiveProjectionMilliseconds = elapsedMilliseconds(stageStart);
+			stageStart = Clock::now();
+			std::optional<Json> refreshedProjection;
+			if (reuseTypeInference) {
+				const Json &prior = previous->at("all_function_projection");
+				if (initialMatcherTree == prior.at("initial_matcher_tree").get_ref<const std::string &>() &&
+					finalMatcherTree == prior.at("final_matcher_tree").get_ref<const std::string &>())
+					refreshedProjection = refreshInactiveFunctionProjection(
+						context, recording->observations, sections, matcherCache, prior, previous->at("inactive_projection"),
+						statistics.inactiveProjectionMatchesRechecked, statistics.sourceProjectionWork.matchEntriesReused,
+						statistics.projectionCopy, showStatistics ? &statistics.matcherProjection.inactiveCopy : nullptr
+					);
+			}
+			if (compiled && !refreshedProjection && compatibleFrontendSyntax)
+				refreshedProjection = refreshTopLevelExecutionProjection(
+					context, recording->observations, sections, declarationUnits, matcherCache, initialMatcherTree,
+					frontendState->at("all_function_projection"), &statistics.sourceProjectionWork,
+					statistics.topLevelProjectionSectionsReused, statistics.projectionCopy
+				);
+			Json resolvedFunctionProjection = nullptr;
+			if (compiled && refreshedProjection)
+				resolvedFunctionProjection = std::move(*refreshedProjection);
+			else if (compiled)
+				resolvedFunctionProjection = captureAllFunctionProjection(
+					context, recording->observations, sections, declarationUnits, matcherCache, initialMatcherTree,
+					finalMatcherTree, frontendState, &statistics.sourceProjectionWork, compatibleFrontendSyntax
+				);
+			if (compiled) {
+				auto projectionStart = Clock::now();
+				{
+					auto timer = initialMatcherProjection.measure(&MatcherProjectionWork::bindings);
+					resolvedFunctionProjection["binding_units"] = bindings.snapshot();
+					resolvedFunctionProjection["initial_parameter_counts"] = initialParameterCounts.snapshot();
+				}
+				resolvedFunctionProjection["matcher_projection"] =
+					initialMatcherProjection.finish(context, resolvedFunctionProjection, matcherCache, sections);
+				initialMatcherProjection.published = &resolvedFunctionProjection["matcher_projection"];
+				{
+					auto timer = initialMatcherProjection.measure(&MatcherProjectionWork::classifications);
+					resolvedFunctionProjection["matcher_projection"]["classifications"] = classification.snapshot();
+				}
+				statistics.matcherProjectionMilliseconds += elapsedMilliseconds(projectionStart);
+			}
+			statistics.projectionMilliseconds = elapsedMilliseconds(stageStart);
+			std::map<const Section *, std::string> sectionPaths;
+			for (const auto &[path, section] : sections)
+				sectionPaths.emplace(section, path);
+			IncrementalInferenceReads inferenceReads(sectionPaths);
+			IncrementalInferenceProducts products(context, sectionPaths, sections, summaryStore, inferenceReads, statistics);
+			InferenceValueIdentities valueIdentities(sectionPaths);
+			// Signatures and scope rules are finalized before preinference. Their
+			// source inputs stay immutable through body inference and persistence.
+			std::map<std::string, std::string> inferenceInputFingerprints;
+			std::unique_ptr<IncrementalIRReuse> functionReuse;
+			std::unique_ptr<IncrementalInferenceReuse> inferenceReuse;
+			std::unordered_set<const Section *> graphStable;
+			Json *priorInference = previous ? &*previous : nullptr;
+			ConstraintReuseState priorConstraints;
+			if (previousFailure && !previousFailure->at("inference_state").is_null())
+				priorInference = &previousFailure->at("inference_state");
+			if (compiled && !reuseTypeInference) {
+				context.recordInferenceDependency = [&](const auto &owner, const auto &dependency, const auto &scope) {
+					inferenceReads.recordDependency(owner, dependency, scope);
+				};
+				context.recordInferenceValue = [&](const auto &owner, const auto &dependency, const auto &scope,
+												   const auto &arguments, const auto &value) {
+					inferenceReads.recordValue(
+						owner, dependency, scope, captureInferenceValueQuery(arguments, value, valueIdentities)
+					);
+				};
+				context.recordCallableLookup = [&](const auto &owner, const auto &source, auto signature, const auto &matches) {
+					inferenceReads.record(owner, source, signature, matches);
+				};
+#include "incrementalInferenceSetup.inl"
+			}
+			stageStart = Clock::now();
+			if (compiled && !reuseTypeInference)
+				compiled = finishTypeInference(context);
+			statistics.inferenceMilliseconds = elapsedMilliseconds(stageStart);
+			statistics.reusedRootExecution = context.reuseRootExecution;
+			auto constraintSnapshotStart = Clock::now();
+			Json constraintState = captureCurrentConstraintState(
+				context, *recording, resolvedFunctionProjection, sectionPaths, inferenceReads, frontendDiagnosticUnits,
+				priorConstraints, compiled, reuseTypeInference, previous ? &*previous : nullptr, statistics
+			);
+			statistics.constraintSnapshotMilliseconds += elapsedMilliseconds(constraintSnapshotStart);
+			statistics.expressionParseHits = parserCache.hits();
+			statistics.temporaryExpressionParseHits = parserCache.temporaryHitCount();
+			statistics.expressionParseMisses = parserCache.missCount();
+			statistics.definitionParseHits = parserCache.definitionHitCount();
+			statistics.definitionParseMisses = parserCache.definitionMissCount();
+			context.sourceOwnerReferencesPublished = {};
+			context.prepareSourceOutlines = {};
+			context.deferParsedLine = {};
+			context.reuseParsedExpression = {};
+			context.recordParsedExpression = {};
+			context.retainParsedTemporaryExpression = {};
+			context.reuseParsedDefinition = {};
+			context.recordParsedDefinition = {};
+			statistics.reusedInferenceInstantiations = inferenceReuse ? inferenceReuse->reusedCount() : 0;
+			statistics.restoredCurrentInferenceProducts = inferenceReuse ? inferenceReuse->currentRestoredCount() : 0;
+			context.reuseInferredInstantiation = {};
+			context.restoreInferredBody = {};
+			context.runIncrementalPreinference = {};
+			context.recordCallableLookup = {};
+			context.recordInferenceDependency = {};
+			context.recordInferenceValue = {};
+			statistics.callableLookupsObserved = inferenceReads.observedCount();
+			statistics.failedCallableLookupsObserved = inferenceReads.failedCount();
+			statistics.callableLookupsChecked = inferenceReads.checkedCount();
+			statistics.callableLookupsChanged = inferenceReads.changedKeys().size();
+			statistics.matcherCacheHits = matcherCache.hits();
+			statistics.referenceMetadataUnitsLoaded = matcherCache.referenceMetadataLoads();
+			statistics.referenceMetadataUnitsReused = matcherCache.referenceMetadataReuses();
+			statistics.matcherPathSnapshotsBuilt = matcherPaths.pathsBuilt();
+			statistics.matcherPathSnapshotsLoaded = matcherPaths.pathsLoaded();
+			statistics.deferredMatchKeysReplayed = matcherCache.deferredKeyReplays();
+			statistics.precedenceMatchKeysReplayed = matcherCache.precedenceKeyReplays();
+			statistics.precedenceMatcherCacheHits = matcherCache.precedenceHits();
+			statistics.matcherKeyMilliseconds = matcherCache.keyTimeMilliseconds();
+			statistics.matcherKeyComputations = matcherCache.keyComputations();
+			statistics.matcherSignatureLookups = matcherCache.signatureLookups();
+			statistics.matcherRestoreMilliseconds = matcherCache.restoreTimeMilliseconds();
+			context.reuseMatcherResult = {};
+			context.recordMatcherResult = {};
+			context.prepareDeferredMatcherReplay = {};
+			context.restoreDeferredBodyUnits = {};
+			context.preparePrecedenceMatcherReplay = {};
+			if (reuseTypeInference) {
+				statistics.reusedTypeInference = true;
+				std::vector<std::string> libraries = previous->at("libraries").get<std::vector<std::string>>();
+				context.requiredLibraries.insert(libraries.begin(), libraries.end());
+				if (compilerOutputUnchanged(context, *previous)) {
+					success = true;
+					statistics.objectKeys = previous->at("object_keys").get<std::vector<std::string>>();
+				} else {
+					success = restoreCompilerOutput(
+						context, directory, retainedPayloads, programEntry, compilerIdentity, options, libraries, statistics,
+						*previous
+					);
+				}
+				if (success) {
+					auto diagnostics = renderCachedDiagnostics(*previous, *recording, context, {});
+					requireCompilerInvariant(diagnostics.has_value(), "unchanged diagnostic sources lost their ranges");
+					std::cerr << *diagnostics;
+					context.diagnostics.clear();
+					statistics.reusedDiagnosticRecords = previous->at("diagnostic_records").size();
+					auto copyTimer = initialMatcherProjection.measure(&MatcherProjectionWork::publishCopy);
+					Json result = copyProjectionFields(
+						*previous, {"all_function_projection", "validation_units", "inactive_projection"},
+						statistics.projectionCopy
+					);
+					copyTimer.stop();
+					result["diagnostics"] = std::move(*diagnostics);
+					result["validation_units"] = validation.snapshot();
+					result["files"] = recording->observations;
+					result["inactive_projection"] = std::move(inactiveProjection);
+					result["all_function_projection"] = std::move(resolvedFunctionProjection);
+					result["all_function_projection"]["binding_units"] = bindings.snapshot();
+					result["frontend_diagnostic_records"] = std::move(frontendDiagnosticRecords);
+					result["frontend_diagnostic_units"] = std::move(frontendDiagnosticUnits);
+					result["matcher_key"] = saveMatcher(IncrementalMatcherCache::SnapshotScope::Complete);
+					recordCompilerOutput(result, statistics, &*previous);
+					recordSemanticSources(result, *recording, context);
+					result["compiler_output"] = compilerOutputIdentity(context);
+					auto writeStart = Clock::now();
+					writeProgramEntry(
+						programEntry, std::move(result), &*previous, showStatistics ? &statistics.payloadWrite : nullptr
+					);
+					statistics.cacheWriteMilliseconds = elapsedMilliseconds(writeStart);
+				}
+			} else if (compiled) {
+				std::map<std::string, std::string> functionSections;
+				Json callableFunctions = Json::object();
+				Json functionInstantiations = Json::object();
+				InferenceValueIdentities functionIdentities(sectionPaths);
+				for (const auto &[section, path] : sectionPaths)
+					if (hasCodegenSectionIdentity(*section))
+						context.functionSymbolIdentities.emplace(section, sectionIdentityDigest(path));
+				context.recordGeneratedFunction = [&](Section *section, const InstantiationKey &key, llvm::Function *function,
+													  bool callable) {
+					std::string name = function->getName().str();
+					functionSections.emplace(name, sectionPaths.at(section));
+					if (callable)
+						callableFunctions[name] = true;
+					functionInstantiations[name] = inferenceSummaryKey(key, functionIdentities).value_or(aggregateGraphVariant);
+				};
+				if (functionReuse) {
+					context.reuseGeneratedFunction = [&](Section *section, Instantiation &, llvm::Function *function) {
+						return functionReuse->reuse(section, function, functionInstantiations);
+					};
+					context.importReusedFunctions = [&](ParseContext &compiled) {
+						return functionReuse->import(compiled, functionInstantiations);
+					};
+				}
+				stageStart = Clock::now();
+				success = generateCode(context, [&](ParseContext &compiled) {
+					statistics.irGenerationMilliseconds = elapsedMilliseconds(stageStart);
+					auto irStart = Clock::now();
+					sortModuleSymbols(*compiled.llvmModule);
+					std::string generatedIR = serializeCachedModule(*compiled.llvmModule);
+					statistics.generatedIRSnapshotMilliseconds = elapsedMilliseconds(irStart);
+					auto snapshotStart = Clock::now();
+					std::vector<std::string> libraries = orderedNativeLibraries(compiled.requiredLibraries);
+					std::string diagnostics;
+					std::set<std::string> diagnosticSources;
+					Json diagnosticRecords = captureCachedDiagnostics(compiled, diagnostics, diagnosticSources);
+					Json result{
+						{"files", recording->observations},
+						{"generated_ir", std::move(generatedIR)},
+						{"module_id", compiled.llvmModule->getModuleIdentifier()},
+						{"libraries", libraries},
+						{"diagnostics", diagnostics},
+						{"diagnostic_records", diagnosticRecords},
+						{"diagnostic_sources", diagnosticSources}
+					};
+					result["debug_ir_inputs"] = captureDebugIRInputs(compiled, sectionPaths);
+					result["matcher_key"] = saveMatcher(IncrementalMatcherCache::SnapshotScope::Complete);
+					result["all_function_projection"] = std::move(resolvedFunctionProjection);
+					result["all_function_projection"]["binding_units"] = bindings.snapshot();
+					result["validation_units"] = validation.snapshot();
+					result["frontend_diagnostic_records"] = std::move(frontendDiagnosticRecords);
+					result["frontend_diagnostic_units"] = std::move(frontendDiagnosticUnits);
+					if (functionReuse) {
+						for (const std::string &name : functionReuse->reusedFunctionNames()) {
+							functionSections.emplace(name, previous->at("function_sections").at(name).get<std::string>());
+							if (previous->at("callable_functions").contains(name))
+								callableFunctions[name] = true;
+							functionInstantiations[name] = previous->at("function_instantiations").at(name);
+						}
+					}
+					result["function_sections"] = functionSections;
+					result["callable_functions"] = callableFunctions;
+					result["function_instantiations"] = std::move(functionInstantiations);
+					std::set<std::string> generatedFunctionPaths;
+					for (const auto &[_, path] : functionSections)
+						generatedFunctionPaths.insert(path);
+					const Json *priorInactiveSources = previous ? &previous->at("inactive_projection").at("sources") : nullptr;
+					std::set<std::string> retainedActivePaths =
+						retainedActiveFunctionPaths(functionReuse.get(), previous ? &*previous : nullptr);
+					Json globalTypes = compiled.reuseRootExecution
+										   ? previous->at("global_types")
+										   : captureGlobalTypeProjection(sectionPaths).value_or(Json(nullptr));
+					result["global_types"] = globalTypes;
+					result["global_storage"] = captureGlobalStorage(compiled);
+					result["inference_summaries"] =
+						inferenceReuse
+							? inferenceReuse->snapshot(
+								  sectionPaths, result.at("function_sections"), result.at("function_instantiations"),
+								  &statistics.reusedInferenceSummarySections, compiled.options.emitDebugInfo
+							  )
+							: captureInferenceSummaries(
+								  compiled, products.sourceIndex(), sectionPaths, products.globalInputs(), summaryStore,
+								  nativeInferenceUnits(result.at("function_sections"), result.at("function_instantiations")),
+								  nullptr, nullptr, compiled.options.emitDebugInfo, &products.references()
+							  );
+					result["root_diagnostics"] =
+						captureRootInferenceDiagnostics(compiled, sectionPaths, products.sourceIndex());
+					result["root_grouping"] =
+						compiled.reuseRootExecution
+							? previous->at("root_grouping")
+							: encodeGroupingProduct(compiled.rootGroupingProduct, products.sourceIndex(), summaryStore);
+					result["section_dependency_graph"] = captureSectionDependencyGraph(
+						compiled, result, sectionPaths, inferenceReads,
+						result.at("all_function_projection").at("constraint_probe_schedule").at("callable_lookups"), statistics,
+						inferenceInputFingerprints, products.globalInputs(),
+						priorInference ? &priorInference->at("section_dependency_graph") : nullptr, graphStable,
+						retainedGraphVariants(functionReuse.get(), previous ? &*previous : nullptr), &products,
+						priorMatchedDependencies(priorConstraints, priorInference)
+					);
+					retainInferenceInputPaths(
+						result.at("all_function_projection").at("constraint_probe_schedule"),
+						result.at("section_dependency_graph"), retainedActivePaths
+					);
+					result["inactive_projection"] = captureInactiveProjection(
+						[&]() {
+						return result.at("all_function_projection").at("declarations");
+					}, compiled, recording->observations, nullptr, &generatedFunctionPaths, &sections, priorInactiveSources,
+						&statistics.sourceProjectionWork, nullptr, &retainedActivePaths
+					);
+					recordSemanticSources(result, *recording, compiled);
+					statistics.snapshotMilliseconds = elapsedMilliseconds(snapshotStart);
+					bool emitted;
+					if (previous && previous->at("generated_ir") == result.at("generated_ir")) {
+						if (previous->at("libraries") == libraries && compilerOutputUnchanged(compiled, *previous)) {
+							statistics.objectKeys = previous->at("object_keys").get<std::vector<std::string>>();
+							emitted = true;
+						} else
+							emitted = restoreCompilerOutput(
+								compiled, directory, retainedPayloads, programEntry, compilerIdentity, options, libraries,
+								statistics, *previous, true
+							);
+					} else
+						emitted = buildCompilerOutput(
+							compiled, directory, retainedPayloads, compilerIdentity, options, libraries, statistics,
+							result.at("generated_ir").get_ref<const std::string &>(), previous ? &*previous : nullptr,
+							functionReuse.get()
+						);
+					if (!emitted)
+						return false;
+					recordCompilerOutput(result, statistics, previous ? &*previous : nullptr);
+					result["compiler_output"] = compilerOutputIdentity(compiled);
+					auto writeStart = Clock::now();
+					writeProgramEntry(
+						programEntry, std::move(result), previous ? &*previous : nullptr,
+						showStatistics ? &statistics.payloadWrite : nullptr,
+						showStatistics ? &statistics.graphEncoding : nullptr
+					);
+					statistics.cacheWriteMilliseconds = elapsedMilliseconds(writeStart);
+					return true;
+				});
+				statistics.codegenMilliseconds = elapsedMilliseconds(stageStart);
+				if (functionReuse)
+					recordIRReuseStatistics(statistics, *functionReuse, *previous, sectionPaths);
+				context.recordGeneratedFunction = {};
+				context.reuseGeneratedFunction = {};
+				context.importReusedFunctions = {};
+			} else if (context.compilationStage >= ParseContext::CompilationStage::ImportedFiles &&
+					   !context.diagnostics.empty()) {
+				auto failureWriteStart = Clock::now();
+				Json savedBindings = bindings.snapshot();
+				Json result{
+					{"binding_units", std::move(savedBindings)},
+					{"matcher_key", saveMatcher(IncrementalMatcherCache::SnapshotScope::Partial)}
+				};
+				recordFailureDiagnostics(result, *recording, context);
+				result["validation_units"] = validation.snapshot();
+				if (constraintState.is_null() && previousFailure)
+					constraintState = previousFailure->at("constraint_state");
+				result["constraint_state"] =
+					constraintState.is_null() ? Json(nullptr) : constraintStateManifest(directory, std::move(constraintState));
+				Json state = nullptr;
+				if (context.hasCompleted(ParseContext::CompilationStage::InferredConstraints)) {
+					auto snapshotStart = Clock::now();
+					state = inferenceStateManifest(
+						directory, captureFailedInferenceState(
+									   context, *recording, resolvedFunctionProjection, sectionPaths, inferenceReads,
+									   inferenceReuse.get(), summaryStore, statistics, inferenceInputFingerprints,
+									   priorInference, graphStable, previous ? &*previous : nullptr, products,
+									   priorMatchedDependencies(priorConstraints, priorInference)
+								   )
+					);
+					statistics.snapshotMilliseconds += elapsedMilliseconds(snapshotStart);
+				} else if (priorInference)
+					state = inferenceStateManifest(directory, *priorInference);
+				result["inference_state"] = std::move(state);
+				writeEntry(failedEntry, result.dump());
+				statistics.cacheWriteMilliseconds += elapsedMilliseconds(failureWriteStart);
+			} else if (!context.diagnostics.empty() && !recording->observations.empty()) {
+				// Source observations begin after valid configuration. Keep
+				// previous semantic products through this early failure.
+				auto failureWriteStart = Clock::now();
+				Json result = previousFailure ? std::move(*previousFailure)
+											  : Json{
+													{"binding_units", Json::object()},
+													{"validation_units", Json::object()},
+													{"matcher_key", ""},
+													{"constraint_state", nullptr},
+													{"inference_state", nullptr}
+												};
+				if (Json &constraints = result.at("constraint_state"); !constraints.is_null())
+					for (const char *field : constraintStateFields)
+						constraints.erase(field);
+				recordFailureDiagnostics(result, *recording, context);
+				writeEntry(failedEntry, result.dump());
+				statistics.cacheWriteMilliseconds += elapsedMilliseconds(failureWriteStart);
+			}
+			auto parserSaveStart = Clock::now();
+			parserIndex.publish(
+				parserCache, compiled ? IncrementalParsedExpressionCache::SnapshotScope::Complete
+									  : IncrementalParsedExpressionCache::SnapshotScope::Partial
+			);
+			statistics.parserSnapshotMilliseconds += elapsedMilliseconds(parserSaveStart);
+			statistics.bodySyntaxUnitsParsed = parserCache.bodyAssemblyCount();
+			statistics.bodySyntaxUnitsRestored = parserCache.bodyRestorationCount();
+			statistics.bodySyntaxUnitsSkipped = parserCache.bodySkippedCount();
+			statistics.sourcePreparation = sourcePreparation.work;
+			statistics.sourceTransforms = sourceTransforms.work;
+			statistics.sectionAnalysis = sourceTransforms.sectionAnalysis;
+		}
+		auto finalizeStart = Clock::now();
+		if (success)
+			storage.remove(failedEntry);
+		statistics.cacheTrimWork = storage.trim();
+		statistics.cacheFinalizeMilliseconds = elapsedMilliseconds(finalizeStart);
+		statistics.fileObservationRequests = recording->observationRequests();
+		statistics.fileObservationsComputed = recording->observationsComputed();
+		statistics.fileObservationsReused = recording->observationsReused();
+		statistics.totalMilliseconds = elapsedMilliseconds(compileStart);
 		if (showStatistics)
-			std::cerr << "incremental: " << Json{{"frontend_reused", statistics.reusedFrontend},
-				{"objects_reused", statistics.reusedObjects}, {"objects_built", statistics.builtObjects}}.dump() << '\n';
+			emitIncrementalStatistics(context, statistics);
 		return success;
 	} catch (const std::exception &error) {
 		std::cerr << "Incremental compilation failed: " << error.what() << '\n';

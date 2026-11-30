@@ -1,0 +1,4 @@
+tests/required/dereference_overload_body/main.dl:9-41: Error: dereference requires a pointer argument
+  note: while inferring intrinsic 'dereference' in '@intrinsic("dereference", right)' with arguments [a 32-bit integer] -> an unresolved value tests/required/dereference_overload_body/main.dl:9-41
+  note: while inferring call ' choose 20 with 22' with arguments [a 32-bit integer, a 32-bit integer] -> an unresolved value tests/required/dereference_overload_body/main.dl:22-40
+  note: while inferring intrinsic 'discard' in '@intrinsic("discard", choose 20 with 22)' with arguments [an unresolved value] -> an unresolved value tests/required/dereference_overload_body/main.dl:1-41

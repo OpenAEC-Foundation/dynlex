@@ -7,7 +7,7 @@ bool ExpressionInferenceSupport::inferArgument(
 		~ReferenceTargetScope() { context.inferringReferenceAssignmentTarget = previous; }
 	} targetScope{context, context.inferringReferenceAssignmentTarget};
 	context.inferringReferenceAssignmentTarget = expr->kind == Expression::Kind::IntrinsicCall &&
-												 intrinsicKind(expr->intrinsicName) == IntrinsicKind::Store && index == 1;
+												 isVariableStoreIntrinsic(intrinsicKind(expr->intrinsicName)) && index == 1;
 	Expression *arg = expr->arguments[index];
 	std::optional<InferenceExecutionSnapshot> beforeArgument;
 	if (expr->kind == Expression::Kind::PatternCall)
@@ -17,8 +17,8 @@ bool ExpressionInferenceSupport::inferArgument(
 	bool inferred = preserveArgumentGrouping ? inferExpressionWithCurrentGrouping(arg, context, flexBindingFrameStack)
 											 : inferExpression(arg, context, false, flexBindingFrameStack);
 	expr->arguments[index] = arg;
-	if (inferred && beforeArgument && beforeArgument->matches(context))
-		argumentScope.unchanged.emplace(arg, std::move(*beforeArgument));
+	if (inferred && beforeArgument)
+		argumentScope.remember(arg, std::move(*beforeArgument), flexBindingFrameStack);
 	return inferred;
 }
 

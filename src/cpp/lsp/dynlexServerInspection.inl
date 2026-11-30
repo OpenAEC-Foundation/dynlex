@@ -22,35 +22,34 @@ static void storeInstantiationSelectionForSection(
 	}
 }
 
-static bool rangeContainsSource(const ::Range &range, const std::string &uri, int line, int character) {
+static bool rangeContainsSource(const ::Range &range, const std::string &sourceKey, int line, int character) {
 	if (!range.line)
 		return false;
 	SourceLocation start = range.sourceStart();
 	SourceLocation end = range.sourceEnd();
 	if (!start.sourceFile || !end.sourceFile)
 		return false;
-	if (pathutil::toAbsoluteUri(start.sourceFile->uri) != uri || start.sourceFileLineIndex != line ||
-		end.sourceFileLineIndex != line) {
+	if (start.sourceFile->canonicalPath != sourceKey || start.sourceFileLineIndex != line || end.sourceFileLineIndex != line) {
 		return false;
 	}
 	return character >= start.column && character < end.column;
 }
 
-static bool rangeContainsSourceForHover(const ::Range &range, const std::string &uri, int line, int character) {
-	if (rangeContainsSource(range, uri, line, character))
+static bool rangeContainsSourceForHover(const ::Range &range, const std::string &sourceKey, int line, int character) {
+	if (rangeContainsSource(range, sourceKey, line, character))
 		return true;
-	if (character > 0 && rangeContainsSource(range, uri, line, character - 1))
+	if (character > 0 && rangeContainsSource(range, sourceKey, line, character - 1))
 		return true;
 	return false;
 }
 
-static VariableReference *findVariableReferenceAt(Section *fromSection, const std::string &uri, int line, int character) {
+static VariableReference *findVariableReferenceAt(Section *fromSection, const std::string &sourceKey, int line, int character) {
 	for (Section *section = fromSection; section; section = section->parent) {
 		for (const auto &[_, refs] : section->variableReferences) {
 			for (VariableReference *reference : refs) {
 				if (!reference)
 					continue;
-				if (rangeContainsSource(reference->range, uri, line, character))
+				if (rangeContainsSource(reference->range, sourceKey, line, character))
 					return reference;
 			}
 		}
@@ -59,7 +58,7 @@ static VariableReference *findVariableReferenceAt(Section *fromSection, const st
 }
 
 static VariableReference *findVariableReferenceInDocument(
-	Section *rootSection, const std::string &uri, int line, int character, Section **outReferenceSection = nullptr
+	Section *rootSection, const std::string &sourceKey, int line, int character, Section **outReferenceSection = nullptr
 ) {
 	if (outReferenceSection)
 		*outReferenceSection = nullptr;
@@ -82,7 +81,7 @@ static VariableReference *findVariableReferenceInDocument(
 			for (VariableReference *reference : refs) {
 				if (!reference)
 					continue;
-				if (!rangeContainsSource(reference->range, uri, line, character))
+				if (!rangeContainsSource(reference->range, sourceKey, line, character))
 					continue;
 				if (outReferenceSection)
 					*outReferenceSection = section;
@@ -93,21 +92,13 @@ static VariableReference *findVariableReferenceInDocument(
 	return nullptr;
 }
 
-static Expression *findVariableExpressionAtSource(Expression *expr, const std::string &uri, int line, int character) {
-	if (!expr)
-		return nullptr;
-	for (Expression *arg : expr->arguments) {
-		if (!arg)
-			continue;
-		if (Expression *nested = findVariableExpressionAtSource(arg, uri, line, character))
-			return nested;
-	}
-	if (expr->kind == Expression::Kind::Variable && rangeContainsSource(expr->range, uri, line, character))
-		return expr;
-	return nullptr;
-}
-
 static std::string formatCompileTimeValue(const CompileTimeValue &value) {
+	if (const auto *resource = std::get_if<ShaderResourceValue>(&value))
+		return "shader binding(" + resource->identity() + ")";
+	if (const auto *integer = std::get_if<WideInteger>(&value))
+		return integer->toString();
+	if (const auto *integer = std::get_if<std::uint64_t>(&value))
+		return std::to_string(*integer);
 	if (const auto *integer = std::get_if<std::int64_t>(&value))
 		return std::to_string(*integer);
 	if (std::holds_alternative<MinimumSignedIntegerMagnitude>(value))
@@ -126,7 +117,7 @@ static std::string formatCompileTimeValue(const CompileTimeValue &value) {
 		return asFloat.str();
 	}
 	if (const auto *text = std::get_if<std::string>(&value))
-		return "\"" + *text + "\"";
+		return quotedSourceString(*text);
 	if (const auto *boolean = std::get_if<bool>(&value))
 		return *boolean ? "true" : "false";
 	if (const auto *typeRef = std::get_if<TypeReferenceValue>(&value)) {
@@ -140,6 +131,18 @@ static std::string formatCompileTimeValue(const CompileTimeValue &value) {
 	return "?";
 }
 
+static std::string markdownCodeSpan(std::string_view text) {
+	size_t longest = 0;
+	size_t run = 0;
+	for (char character : text) {
+		run = character == '`' ? run + 1 : 0;
+		longest = std::max(longest, run);
+	}
+	std::string delimiter(longest + 1, '`');
+	bool pad = !text.empty() && (text.front() == '`' || text.back() == '`');
+	return delimiter + (pad ? " " : "") + std::string(text) + (pad ? " " : "") + delimiter;
+}
+
 static Json makeVariableHoverContents(const std::string &typeText, const std::optional<CompileTimeValue> &value) {
 	std::ostringstream markdown;
 	if (!typeText.empty()) {
@@ -149,19 +152,9 @@ static Json makeVariableHoverContents(const std::string &typeText, const std::op
 	if (hasKnownValue) {
 		if (!typeText.empty())
 			markdown << "\n\n";
-		markdown << "value: `" << formatCompileTimeValue(*value) << "`";
+		markdown << "value: " << markdownCodeSpan(formatCompileTimeValue(*value));
 	}
 	return Json{{"kind", "markdown"}, {"value", markdown.str()}};
-}
-
-static Section *findNearestInstantiatedSectionForHover(Section *section) {
-	if (!section)
-		return nullptr;
-	for (Section *current = section; current; current = current->parent) {
-		if (!current->instantiations.empty())
-			return current;
-	}
-	return section;
 }
 
 static const Instantiation *findSelectedInstantiationForSection(
@@ -206,111 +199,84 @@ static const Instantiation *findSelectedInstantiationForSection(
 	return &ownerSection->instantiations.begin()->second;
 }
 
-static std::optional<CompileTimeValue> lookupExpressionHoverValue(
-	Expression *expr, Section *ownerSection, const std::string &selectionKey,
+static const Expression *lookupExpressionForHover(
+	const Expression *expr, Section *ownerSection, const std::string &selectionKey,
 	const std::unordered_map<std::string, std::string> &selectedInstantiationBySelectionKey
 ) {
 	if (!expr)
-		return std::nullopt;
-	Section *instantiatedOwnerSection = findNearestInstantiatedSectionForHover(ownerSection);
+		return nullptr;
+	Section *instantiatedOwnerSection = sourceInstantiationOwner(ownerSection);
 	const Instantiation *selectedInstantiation =
 		findSelectedInstantiationForSection(instantiatedOwnerSection, selectionKey, selectedInstantiationBySelectionKey);
-	if (selectedInstantiation) {
-		Expression *instanceExpression = selectedInstantiation->body ? selectedInstantiation->body->findCloneOf(expr) : nullptr;
-		if (instanceExpression && isCompileTimeKnown(instanceExpression->compileTimeValue))
-			return instanceExpression->compileTimeValue;
-		return std::nullopt;
-	}
-	CompileTimeValue storedValue = getExpressionCompileTimeValue(expr);
-	if (isCompileTimeKnown(storedValue))
-		return storedValue;
-	return std::nullopt;
+	return inferredSourceExpression(expr, selectedInstantiation);
 }
 
-static std::optional<CompileTimeValue> lookupConstantValueInInstantiation(
-	Section *ownerSection, const Instantiation &instantiation, VariableReference *referenceAtHover,
-	VariableReference *variableDefinition, const std::string &variableName
-) {
-	if (instantiation.body && referenceAtHover) {
-		if (std::optional<CompileTimeValue> value = instantiation.body->compileTimeValueForReference(referenceAtHover))
-			return value;
-	}
-	if (instantiation.body && variableDefinition) {
-		if (std::optional<CompileTimeValue> value = instantiation.body->compileTimeValueForReference(variableDefinition))
-			return value;
-	}
-	auto parameterIt = instantiation.constantParameterValues.find(variableName);
-	if (parameterIt == instantiation.constantParameterValues.end() && variableDefinition &&
-		variableDefinition->name != variableName) {
-		parameterIt = instantiation.constantParameterValues.find(variableDefinition->name);
-	}
-	if (parameterIt != instantiation.constantParameterValues.end() && isCompileTimeKnown(parameterIt->second))
-		return parameterIt->second;
-	(void)ownerSection;
-	return std::nullopt;
-}
-
-static std::optional<CompileTimeValue>
-lookupDirectExpressionValueForReference(const ParseContext &parseContext, VariableReference *reference) {
+static std::optional<DataType> lookupReferenceTypeInBody(const InstantiatedSectionBody &body, VariableReference *reference) {
 	if (!reference)
 		return std::nullopt;
-	for (CodeLine *line : parseContext.codeLines) {
-		if (!line || !line->expression)
-			continue;
-		std::optional<CompileTimeValue> result;
-		visitExpressionTree(line->expression, [&](Expression *expression) {
-			if (expression->kind != Expression::Kind::Variable || expression->variable != reference ||
-				!isCompileTimeKnown(expression->compileTimeValue))
+	for (Expression *root : body.lineExpressions) {
+		std::optional<DataType> type;
+		visitExpressionTree(root, [&](Expression *expression) {
+			if (expression->kind != Expression::Kind::Variable || expression->variable != reference)
 				return false;
-			result = expression->compileTimeValue;
+			type = expression->type;
 			return true;
 		});
-		if (result)
-			return result;
+		if (type)
+			return type;
+	}
+	for (const auto &child : body.childBodies) {
+		if (std::optional<DataType> type = lookupReferenceTypeInBody(*child, reference))
+			return type;
 	}
 	return std::nullopt;
+}
+
+static DataType lookupVariableHoverType(
+	const Expression *sourceExpression, Section *sourceScope, Section *ownerSection, VariableReference *reference,
+	VariableReference *definition, const std::string &name, const std::string &selectionKey,
+	const std::unordered_map<std::string, std::string> &selections, const DataType &templateType
+) {
+	if (sourceExpression) {
+		const Expression *expression =
+			lookupExpressionForHover(sourceExpression, sourceScope, makeSelectionKey(sourceExpression->range), selections);
+		return expression ? expression->type : DataType{};
+	}
+	const Instantiation *instance =
+		findSelectedInstantiationForSection(sourceInstantiationOwner(ownerSection), selectionKey, selections);
+	if (!instance)
+		return templateType;
+	if (instance->body) {
+		if (std::optional<DataType> type = lookupReferenceTypeInBody(*instance->body, reference))
+			return *type;
+		if (std::optional<DataType> type = lookupReferenceTypeInBody(*instance->body, definition))
+			return *type;
+	}
+	// Parameters are declared in the signature, outside the executable body.
+	auto parameter = instance->parameterTypesByName.find(name);
+	return parameter != instance->parameterTypesByName.end() ? parameter->second : DataType{};
 }
 
 static std::optional<CompileTimeValue> lookupHoverConstantValue(
-	const ParseContext &parseContext, Section *ownerSection, VariableReference *referenceAtHover,
-	VariableReference *variableDefinition, const std::string &variableName, const std::string &selectionKey,
-	const std::unordered_map<std::string, std::string> &selectedInstantiationBySelectionKey
+	const Expression *sourceExpression, Section *sourceScope, Section *ownerSection, VariableReference *definition,
+	const std::string &variableName, const std::string &selectionKey,
+	const std::unordered_map<std::string, std::string> &selections
 ) {
-	if (ownerSection && ownerSection->instantiations.size() == 1) {
-		const Instantiation &inst = ownerSection->instantiations.begin()->second;
-		return lookupConstantValueInInstantiation(ownerSection, inst, referenceAtHover, variableDefinition, variableName);
+	if (sourceExpression) {
+		const Expression *expression =
+			lookupExpressionForHover(sourceExpression, sourceScope, makeSelectionKey(sourceExpression->range), selections);
+		return expression ? std::optional<CompileTimeValue>(getExpressionCompileTimeValue(expression)) : std::nullopt;
 	}
-
-	if (ownerSection && ownerSection->instantiations.size() > 1) {
-		auto selectedIt = selectedInstantiationBySelectionKey.find(selectionKey);
-		std::string selectedKey;
-		if (selectedIt != selectedInstantiationBySelectionKey.end())
-			selectedKey = selectedIt->second;
-		else if (!ownerSection->instantiations.empty())
-			selectedKey = makeInstantiationSignature(ownerSection->instantiations.begin()->first);
-		for (const auto &[instantiationKey, inst] : ownerSection->instantiations) {
-			if (makeInstantiationSignature(instantiationKey) != selectedKey)
-				continue;
-			return lookupConstantValueInInstantiation(ownerSection, inst, referenceAtHover, variableDefinition, variableName);
-		}
+	// Signature parameters have no executable expression at their declaration.
+	const Instantiation *instance =
+		findSelectedInstantiationForSection(sourceInstantiationOwner(ownerSection), selectionKey, selections);
+	if (!instance)
 		return std::nullopt;
-	}
-
-	if (std::optional<CompileTimeValue> value = lookupDirectExpressionValueForReference(parseContext, referenceAtHover))
-		return value;
-	if (std::optional<CompileTimeValue> value = lookupDirectExpressionValueForReference(parseContext, variableDefinition))
-		return value;
-
-	return std::nullopt;
-}
-
-static std::optional<CompileTimeValue> lookupConstantValueByNameInOwnerSection(
-	const ParseContext &parseContext, Section *ownerSection, VariableReference *definition, const std::string &name,
-	const std::string &selectionKey, const std::unordered_map<std::string, std::string> &selectedInstantiationBySelectionKey
-) {
-	return lookupHoverConstantValue(
-		parseContext, ownerSection, nullptr, definition, name, selectionKey, selectedInstantiationBySelectionKey
-	);
+	auto parameter = instance->constantParameterValues.find(variableName);
+	if (parameter == instance->constantParameterValues.end() && definition && definition->name != variableName)
+		parameter = instance->constantParameterValues.find(definition->name);
+	return parameter != instance->constantParameterValues.end() ? std::optional<CompileTimeValue>(parameter->second)
+																: std::nullopt;
 }
 
 static PatternDefinition *matchedPatternDefinitionForHover(const Expression *expr) {
@@ -348,18 +314,19 @@ struct CursorResolution {
 };
 
 static std::optional<CursorResolution>
-resolveCursorData(ParseContext &context, const std::string &uri, int line, int character) {
+resolveCursorData(ParseContext &context, const std::string &sourceKey, int line, int character) {
 	for (CodeLine *codeLine : context.codeLines) {
-		if (!codeLine || !codeLine->containsSourceLocation(uri, line, character) || !codeLine->expression)
+		if (!codeLine || !codeLine->containsCanonicalSourceLocation(sourceKey, line, character) || !codeLine->expression)
 			continue;
-		int localOffset = codeLine->mapSourceToOffset(uri, line, character);
+		int localOffset = codeLine->mapCanonicalSourceToOffset(sourceKey, line, character);
 		if (localOffset < 0)
 			continue;
 
-		Expression *expr = findDeepestExpression(codeLine->expression, localOffset);
-		if (Expression *sourceVariable = findVariableArgumentAtOffset(codeLine->expression, localOffset))
+		Expression *root = codeLine->expression;
+		Expression *expr = findDeepestExpression(root, localOffset);
+		if (Expression *sourceVariable = findVariableArgumentAtOffset(root, localOffset))
 			expr = sourceVariable;
-		else if (Expression *sourceVariable = findVariableExpressionAtSource(codeLine->expression, uri, line, character))
+		else if (Expression *sourceVariable = sourceVariableExpressionAt(root, codeLine->mapOffsetToSource(localOffset, true)))
 			expr = sourceVariable;
 
 		CursorResolution resolved;
@@ -372,7 +339,7 @@ resolveCursorData(ParseContext &context, const std::string &uri, int line, int c
 			resolved.definitionAtCursor = expr->variable->definition ? expr->variable->definition : expr->variable;
 			resolved.variableName = expr->variable->name;
 		} else {
-			VariableReference *reference = findVariableReferenceAt(codeLine->section, uri, line, character);
+			VariableReference *reference = findVariableReferenceAt(codeLine->section, sourceKey, line, character);
 			if (reference) {
 				resolved.referenceAtCursor = reference;
 				resolved.definitionAtCursor = reference->definition ? reference->definition : reference;
@@ -396,12 +363,18 @@ std::optional<Location> DynLexServer::onDefinition(const TextDocumentPositionPar
 }
 
 std::optional<Location> DynLexServer::definitionInContext(ParseContext *context, const TextDocumentPositionParams &params) {
+	const std::string sourceKey = canonicalSourceKey(params.textDocument.uri);
+	for (const auto &[path, target] : context->importDefinitions) {
+		const int offset = path.line->mapCanonicalSourceToOffset(sourceKey, params.position.line, params.position.character);
+		if (offset >= path.start() && offset < path.end())
+			return Location{pathutil::toAbsoluteUri(target->uri), {}};
+	}
 	if (!hasCompilationStage(context, ParseContext::CompilationStage::ResolvedPatterns)) {
 		return std::nullopt;
 	}
 
 	std::optional<CursorResolution> resolved =
-		resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character);
+		resolveCursorData(*context, sourceKey, params.position.line, params.position.character);
 	if (!resolved.has_value())
 		return std::nullopt;
 	if (resolved->expr && resolved->expr->kind == Expression::Kind::PatternCall && resolved->matchedPattern) {
@@ -445,15 +418,28 @@ std::optional<Hover> DynLexServer::onHover(const TextDocumentPositionParams &par
 }
 
 std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const TextDocumentPositionParams &params) {
+	const std::string sourceKey = canonicalSourceKey(params.textDocument.uri);
 	if (!hasCompilationStage(context, ParseContext::CompilationStage::InferredTypes))
 		return std::nullopt;
+
+	std::optional<CursorResolution> resolved =
+		resolveCursorData(*context, sourceKey, params.position.line, params.position.character);
+	if (!resolved.has_value() && params.position.character > 0) {
+		resolved = resolveCursorData(*context, sourceKey, params.position.line, params.position.character - 1);
+	} else if (resolved.has_value() && !resolved->referenceAtCursor && params.position.character > 0) {
+		std::optional<CursorResolution> previousCharResolved =
+			resolveCursorData(*context, sourceKey, params.position.line, params.position.character - 1);
+		if (previousCharResolved.has_value() && previousCharResolved->referenceAtCursor)
+			resolved = std::move(previousCharResolved);
+	}
+	const Expression *sourceVariable =
+		resolved && resolved->expr && resolved->expr->kind == Expression::Kind::Variable ? resolved->expr : nullptr;
+	Section *sourceScope = sourceVariable ? resolved->codeLine->section : nullptr;
 
 	for (const ParseContext::SourceTokenAnnotation &annotation : context->sourceTokenAnnotations) {
 		if (annotation.kind != ParseContext::SourceTokenKind::Variable)
 			continue;
-		if (!rangeContainsSourceForHover(
-				annotation.range, params.textDocument.uri, params.position.line, params.position.character
-			))
+		if (!rangeContainsSourceForHover(annotation.range, sourceKey, params.position.line, params.position.character))
 			continue;
 		if (!annotation.range.line || !annotation.range.line->section)
 			continue;
@@ -475,11 +461,17 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 		}
 		ownerSection = findBestSectionForVariableLookup(*context, ownerSection, ownedVariable->definition, variableName);
 		std::string selectionKey = makeSelectionKey(annotation.range);
-		std::optional<CompileTimeValue> value = lookupConstantValueByNameInOwnerSection(
-			*context, ownerSection, ownedVariable->definition, variableName, selectionKey, selectedInstantiationBySelectionKey
+		VariableReference *reference =
+			findVariableReferenceAt(annotation.range.line->section, sourceKey, params.position.line, params.position.character);
+		std::optional<CompileTimeValue> value = lookupHoverConstantValue(
+			sourceVariable, sourceScope, ownerSection, ownedVariable->definition, variableName, selectionKey,
+			selectedInstantiationBySelectionKey
 		);
 		bool hasKnownValue = value.has_value() && isCompileTimeKnown(*value);
-		std::string typeText = typeToUserName(ownedVariable->type);
+		std::string typeText = typeToUserName(lookupVariableHoverType(
+			sourceVariable, sourceScope, ownerSection, reference, ownedVariable->definition, variableName, selectionKey,
+			selectedInstantiationBySelectionKey, ownedVariable->type
+		));
 		if (typeText.empty() && !hasKnownValue)
 			continue;
 
@@ -492,9 +484,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 	for (const ParseContext::SourceTokenAnnotation &annotation : context->sourceTokenAnnotations) {
 		if (annotation.kind != ParseContext::SourceTokenKind::PatternReference)
 			continue;
-		if (!rangeContainsSourceForHover(
-				annotation.range, params.textDocument.uri, params.position.line, params.position.character
-			))
+		if (!rangeContainsSourceForHover(annotation.range, sourceKey, params.position.line, params.position.character))
 			continue;
 		PatternDefinition *definition = findDefinitionBySignature(
 			*context, annotation.referencedPatternType, annotation.range.subString,
@@ -523,9 +513,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 			for (PatternDefinition *definition : section->patternDefinitions) {
 				if (!definition)
 					continue;
-				if (!rangeContainsSource(
-						definition->range, params.textDocument.uri, params.position.line, params.position.character
-					))
+				if (!rangeContainsSource(definition->range, sourceKey, params.position.line, params.position.character))
 					continue;
 				Hover hover;
 				hover.contents = definition->toString();
@@ -537,16 +525,6 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 		}
 	}
 
-	std::optional<CursorResolution> resolved =
-		resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character);
-	if (!resolved.has_value() && params.position.character > 0) {
-		resolved = resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character - 1);
-	} else if (resolved.has_value() && !resolved->referenceAtCursor && params.position.character > 0) {
-		std::optional<CursorResolution> previousCharResolved =
-			resolveCursorData(*context, params.textDocument.uri, params.position.line, params.position.character - 1);
-		if (previousCharResolved.has_value() && previousCharResolved->referenceAtCursor)
-			resolved = std::move(previousCharResolved);
-	}
 	if (resolved.has_value()) {
 		Expression *expr = resolved->expr;
 		PatternDefinition *matchedPattern = resolved->matchedPattern;
@@ -558,12 +536,15 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 			if (!expressionOwnerSection && expr->range.line)
 				expressionOwnerSection = expr->range.line->section;
 			std::string selectionKey = makeSelectionKey(expr->range);
+			const Expression *instanceExpression =
+				lookupExpressionForHover(expr, expressionOwnerSection, selectionKey, selectedInstantiationBySelectionKey);
 			std::optional<CompileTimeValue> expressionValue =
-				lookupExpressionHoverValue(expr, expressionOwnerSection, selectionKey, selectedInstantiationBySelectionKey);
+				instanceExpression ? std::optional<CompileTimeValue>(getExpressionCompileTimeValue(instanceExpression))
+								   : std::nullopt;
 			bool hasKnownExpressionValue = expressionValue.has_value() && isCompileTimeKnown(*expressionValue);
 			if (hasKnownExpressionValue) {
 				Hover hover;
-				hover.contents = makeVariableHoverContents(typeToUserName(expr->type), expressionValue);
+				hover.contents = makeVariableHoverContents(typeToUserName(instanceExpression->type), expressionValue);
 				hover.range = convertRange(expr->range);
 				return hover;
 			}
@@ -584,8 +565,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 					findOwningVariableSection(referenceAtHover->range.line->section, variableDefinition, variableName);
 			if (!ownerSection) {
 				ownerSection = findOwningVariableSectionAtSource(
-					*context, params.textDocument.uri, params.position.line, params.position.character, variableDefinition,
-					variableName
+					*context, sourceKey, params.position.line, params.position.character, variableDefinition, variableName
 				);
 			}
 			if (Section *instantiatedOwner =
@@ -603,14 +583,13 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 				if (!ownedVariable)
 					ownedVariable = ownerSection->findVariable(variableName);
 
-				std::string typeText;
-				if (ownedVariable)
-					typeText = typeToUserName(ownedVariable->type);
-				else if (expr && expr->kind == Expression::Kind::Variable)
-					typeText = typeToUserName(expr->type);
+				std::string typeText = typeToUserName(lookupVariableHoverType(
+					sourceVariable, sourceScope, ownerSection, referenceAtHover, variableDefinition, variableName, selectionKey,
+					selectedInstantiationBySelectionKey, ownedVariable ? ownedVariable->type : (expr ? expr->type : DataType{})
+				));
 
 				std::optional<CompileTimeValue> value = lookupHoverConstantValue(
-					*context, ownerSection, referenceAtHover, variableDefinition, variableName, selectionKey,
+					sourceVariable, sourceScope, ownerSection, variableDefinition, variableName, selectionKey,
 					selectedInstantiationBySelectionKey
 				);
 				bool hasKnownValue = value.has_value() && isCompileTimeKnown(*value);
@@ -634,7 +613,7 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 
 	Section *referenceSection = nullptr;
 	VariableReference *referenceAtHover = findVariableReferenceInDocument(
-		context->mainSection, params.textDocument.uri, params.position.line, params.position.character, &referenceSection
+		context->mainSection, sourceKey, params.position.line, params.position.character, &referenceSection
 	);
 	if (!referenceAtHover) {
 		if (definitionHover.has_value())
@@ -644,9 +623,8 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 
 	std::string variableName = referenceAtHover->name;
 	VariableReference *variableDefinition = referenceAtHover->definition ? referenceAtHover->definition : referenceAtHover;
-	Section *ownerSection = findOwningVariableSectionAtSource(
-		*context, params.textDocument.uri, params.position.line, params.position.character, variableDefinition, variableName
-	);
+	Section *ownerSection = findOwningVariableSection(referenceSection, variableDefinition, variableName);
+	ownerSection = findBestSectionForVariableLookup(*context, ownerSection, variableDefinition, variableName);
 	if (!ownerSection) {
 		if (definitionHover.has_value())
 			return definitionHover;
@@ -659,12 +637,13 @@ std::optional<Hover> DynLexServer::hoverInContext(ParseContext *context, const T
 	if (variableIt != ownerSection->variables.end())
 		ownedVariable = variableIt->second;
 
-	std::string typeText;
-	if (ownedVariable)
-		typeText = typeToUserName(ownedVariable->type);
+	std::string typeText = typeToUserName(lookupVariableHoverType(
+		sourceVariable, sourceScope, ownerSection, referenceAtHover, variableDefinition, variableName, selectionKey,
+		selectedInstantiationBySelectionKey, ownedVariable ? ownedVariable->type : DataType{}
+	));
 
 	std::optional<CompileTimeValue> value = lookupHoverConstantValue(
-		*context, ownerSection, referenceAtHover, variableDefinition, variableName, selectionKey,
+		sourceVariable, sourceScope, ownerSection, variableDefinition, variableName, selectionKey,
 		selectedInstantiationBySelectionKey
 	);
 	bool hasKnownValue = value.has_value() && isCompileTimeKnown(*value);
@@ -697,6 +676,7 @@ void DynLexServer::appendInstantiationsInContext(
 ) {
 	if (!hasCompilationStage(context, ParseContext::CompilationStage::InferredTypes))
 		return;
+	const std::string sourceKey = canonicalSourceKey(params.uri);
 
 	std::vector<Section *> stack{context->mainSection};
 	while (!stack.empty()) {
@@ -712,7 +692,7 @@ void DynLexServer::appendInstantiationsInContext(
 			for (VariableReference *referenceAtHover : refs) {
 				if (!referenceAtHover || !referenceAtHover->range.line || !referenceAtHover->range.line->sourceFile)
 					continue;
-				if (pathutil::toAbsoluteUri(referenceAtHover->range.line->sourceFile->uri) != params.uri)
+				if (referenceAtHover->range.line->sourceFile->canonicalPath != sourceKey)
 					continue;
 
 				std::string variableName = referenceAtHover->name;
@@ -753,7 +733,7 @@ void DynLexServer::appendInstantiationsInContext(
 				for (PatternDefinition *definition : section->patternDefinitions) {
 					if (!definition || !definition->range.line || !definition->range.line->sourceFile)
 						continue;
-					if (pathutil::toAbsoluteUri(definition->range.line->sourceFile->uri) != params.uri)
+					if (definition->range.line->sourceFile->canonicalPath != sourceKey)
 						continue;
 					std::string selectionKey = makeSelectionKey(definition->range);
 					if (selectionKey.empty() || seenSelectionKeys.contains(selectionKey))
@@ -805,6 +785,15 @@ std::vector<CodeAction> DynLexServer::onCodeAction(const CodeActionParams &param
 		return {};
 	std::vector<CodeAction> actions;
 	for (const Diagnostic &diag : params.context.diagnostics) {
+		if (diag.data && diag.data->contains("libraryAlias")) {
+			auto alias = diag.data->at("libraryAlias").get<std::string>();
+			CodeAction action;
+			action.title = "Add " + alias + " library to project";
+			action.diagnostics.push_back(diag);
+			action.command =
+				Json{{"title", action.title}, {"command", "dynlex.addLibrary"}, {"arguments", Json::array({alias})}};
+			actions.push_back(std::move(action));
+		}
 		if (!diag.data || !diag.data->contains("quickFixes"))
 			continue;
 		for (const Json &fix : (*diag.data)["quickFixes"]) {
@@ -846,13 +835,19 @@ std::optional<std::string> DynLexServer::onReadDocument(const TextDocumentIdenti
 	auto document = documents.find(params.uri);
 	if (document != documents.end())
 		return document->second->content;
+	const std::string sourceKey = canonicalSourceKey(params.uri);
+	if (const TextDocument *openDocument = findOpenDocumentForSource(documents, sourceKey))
+		return openDocument->content;
 
 	ParseContext *context = findContextFor(params.uri);
-	if (!hasCompilationStage(context, ParseContext::CompilationStage::ImportedFiles))
+	if (!context)
 		return std::nullopt;
 	for (const auto &[_, sourceFile] : context->importedFiles) {
-		if (sourceFile && pathutil::toAbsoluteUri(sourceFile->uri) == params.uri)
-			return sourceFile->content;
+		if (sourceFile && sourceFile->canonicalPath == sourceKey) {
+			LspFileSystem currentFiles(documents);
+			SourceFile *current = currentFiles.getFile(sourceKey);
+			return current ? std::optional<std::string>(current->content) : std::nullopt;
+		}
 	}
 	return std::nullopt;
 }
@@ -873,7 +868,7 @@ std::vector<int> DynLexServer::generateSemanticTokens(const std::string &uri) {
 	for (ParseContext *context : contexts) {
 		if (!hasCompilationStage(context, ParseContext::CompilationStage::AnalyzedSections))
 			continue;
-		const auto contextTokens = collectSemanticTokens(*context, uri, docIt->second->lineCount(), false);
+		const auto contextTokens = collectSemanticTokens(*context, *docIt->second, false);
 		for (size_t lineIndex = 0; lineIndex < contextTokens.size(); ++lineIndex) {
 			for (const SemanticToken &token : contextTokens[lineIndex])
 				mergedTokens.add(static_cast<int>(lineIndex), token);

@@ -31,35 +31,91 @@ bool ensureSectionInstantiationInferred(
 	if (instIt == section->instantiations.end())
 		instIt = section->instantiations.emplace(instantiationKey, Instantiation{}).first;
 	Instantiation &inst = instIt->second;
-	if (!inst.body)
-		inst.body = callerContext ? callerContext->cloneSectionBody(section) : parseContext.cloneSectionBody(section);
+	inst.invokedDefinition = definition;
+	auto storageScope = parseContext.storageScopeForInstantiation(section, instantiationKey);
+	inst.storageScope = storageScope;
+	if (callerContext)
+		callerContext->recordBodyRead(*section, storageScope);
 	if (inst.argumentTypes.empty())
 		inst.argumentTypes = argTypes;
 	else
 		requireCompilerInvariant(inst.argumentTypes == argTypes, "Instantiation argumentTypes diverged from map key");
+	if (inst.inferring) {
+		requireCompilerInvariant(callerContext, "recursive section inference requires its caller context");
+		// A reference needs the callable's signature, not another traversal
+		// of its active body. Retain its identity while the owning body pass
+		// resolves the result, just as for an unresolved recursive call.
+		if (!inst.returnType.isDeduced())
+			observeUnresolvedRecursiveDependency(*callerContext);
+		return true;
+	}
 	inst.requiredCompileTimeParameters = explicitCompileTimeParameters;
 	seedInstantiationParameterTypes(inst, paramBindings, argTypes);
 	seedInstantiationCompileTimeParameters(
 		inst, paramBindings, argTypes, inst.requiredCompileTimeParameters, evaluateParameterValue
 	);
-	if (inst.returnType.isDeduced() && !inst.needsReinfer)
+	bool unavailable = parseContext.inferenceProducts && !inst.inferring &&
+					   !inferenceInstanceAvailable(parseContext, inst.storageScope, callerContext);
+	if ((!inst.returnType.isDeduced() || (inst.inferenceReusedFromCache && unavailable)) &&
+		parseContext.reuseInferredInstantiation) {
+		bool prepared = parseContext.reuseInferredInstantiation(
+			section, instantiationKey, inst, ParseContext::InferenceReuseUse::Callable, callerContext, nullptr
+		);
+		if (!prepared && unavailable) {
+			inst.failure.reset();
+			inst.needsReinfer = true;
+		}
+	}
+	if (inst.inferenceReusedFromCache && parseContext.reuseInferredInstantiation)
+		parseContext.reuseInferredInstantiation(
+			section, instantiationKey, inst, ParseContext::InferenceReuseUse::Callable, callerContext, nullptr
+		);
+	if (parseContext.inferenceProducts && inst.valid && inst.returnType.isDeduced() && !inst.inferring &&
+		!supportsGroupingQuery(inst, callerContext))
+		inst.needsReinfer = true;
+	if (inst.valid && inst.returnType.isDeduced() && !inst.needsReinfer &&
+		(!parseContext.inferenceProducts || inferenceInstanceAvailable(parseContext, inst.storageScope, callerContext))) {
+		if (callerContext)
+			observeGroupingResult(inst, *callerContext);
+		InferenceContext publication(parseContext, callerContext && callerContext->trial);
+		if (callerContext)
+			publication.inheritDiagnosticContext(*callerContext);
+		publishDeferredInferenceDiagnostics(publication, inst);
 		return inst.valid;
-	if (inst.inferring)
-		return inst.returnType.isDeduced() && inst.valid;
+	}
+	if (inst.failure) {
+		if (parseContext.inferenceProducts && callerContext && !inst.groupingProduct->providedInstances.empty())
+			recordInferenceInstance(*callerContext, inst.storageScope, false);
+		if (callerContext)
+			replayInferenceFailure(*callerContext, *inst.failure);
+		return false;
+	}
 
-	ScopedSectionLocalVariableState calleeVariableState(section);
+	ScopedSectionLocalVariableState calleeVariableState(parseContext, section);
 	InferenceContext context(parseContext, callerContext && callerContext->trial);
+	struct RetainTrialProducts {
+		InferenceContext &child;
+		InferenceContext *caller;
+		~RetainTrialProducts() {
+			if (caller)
+				caller->groupingTrace = child.groupingTrace;
+			if (child.trial)
+				caller->absorbTrialResultsFrom(child);
+		}
+	} retainTrialProducts{context, callerContext};
 	if (callerContext) {
+		context.inheritDiagnosticContext(*callerContext);
+		context.inheritedGroupingContext = callerContext;
+		context.groupingTrace = callerContext->groupingTrace;
+		context.dependencyReads = callerContext->dependencyReads;
 		// Cached instantiations cannot consume the caller's tracked constants.
 		// Only globals and instantiation-key parameter constants enter a pass.
-		context.inheritedTrialExpressionValues =
-			callerContext->trial ? &callerContext->trialExpressionValues : callerContext->inheritedTrialExpressionValues;
+		context.inheritedTrialContext = callerContext->trial ? callerContext : callerContext->inheritedTrialContext;
 		context.trialJournal = callerContext->trialJournal;
 		context.unresolvedPatternConstraintSignal = callerContext->unresolvedPatternConstraintSignal;
-		context.suppressDiagnostics = callerContext->suppressDiagnostics;
-		context.suppressReinferPassDiagnostics = callerContext->suppressReinferPassDiagnostics;
 	}
 	Instantiation *savedInst = context.currentInstantiation;
+	int failureBase = static_cast<int>(context.diagnosticTraceDepth());
 	Range fallbackRange = definition			 ? definition->range
 						  : section->openingLine ? Range(section->openingLine, section->openingLine->patternText)
 												 : Range{};
@@ -69,6 +125,7 @@ bool ensureSectionInstantiationInferred(
 		context, inst, definition, fallbackRange, std::move(functionName), callerInstantiation != nullptr, [&]() {
 		seedInstantiationParameterTypes(inst, paramBindings, argTypes);
 		beginParameterOutputReinference(inst);
+		inst.accessedGlobalReferences.clear();
 		inst.writtenGlobalReferences.clear();
 		inst.finalGlobalConstantValues.clear();
 		inst.finalGlobalAddressProvenance.clear();
@@ -91,8 +148,9 @@ bool ensureSectionInstantiationInferred(
 		context.currentVariableValues.clear();
 		context.currentAddressState = {};
 		context.currentSubject = {};
-		if (context.trial)
-			inst.body = context.cloneSectionBody(section);
+		if (context.trial || !inst.body)
+			inst.body = context.cloneSectionBody(section, nullptr, storageScope);
+		parseContext.functionBodyInferencePasses++;
 		bool passSucceeded = inferSection(section, inst.body.get(), nullptr, context, {}, &instantiationFallsThrough);
 		finishParameterOutputReinference(context, inst, passSucceeded);
 		inst.fallsThrough = instantiationFallsThrough;
@@ -122,23 +180,24 @@ bool ensureSectionInstantiationInferred(
 	);
 	context.currentInstantiation = savedInst;
 	inst.inferring = false;
-	inst.valid = inferenceSucceeded;
+	inst.valid = inferenceSucceeded && context.typesValid;
+	if (inst.valid && !inst.needsReinfer)
+		inst.valid = validateLocalVariableTypes(section, *inst.body, context);
+	if (!inst.valid && !inst.needsReinfer)
+		inst.failure = captureInferenceFailure(context, failureBase);
 	if (callerContext) {
-		if (inferenceSucceeded && inst.needsReinfer)
+		if (inst.valid && inst.needsReinfer)
 			propagateUnresolvedRecursiveDependencyToCaller(*callerContext, callerInstantiation);
 		callerContext->inheritTypeFailureFrom(context);
-		if (!inferenceSucceeded || !context.typesValid)
+		if (!inst.valid)
 			callerContext->typesValid = false;
 	}
-	if (!inst.valid || !context.typesValid)
-		return false;
-
-	if (!inst.needsReinfer && !validateLocalVariableTypes(section, *inst.body, context)) {
-		inst.valid = false;
-		if (callerContext)
-			callerContext->inheritTypeFailureFrom(context);
+	if (!inst.valid) {
+		noteInferenceProduct(inst, context);
 		return false;
 	}
+
+	inst.bodyInferred = !inst.needsReinfer;
 	InstantiationKey refinedKey =
 		buildInstantiationKey(inst.requiredCompileTimeParameters, paramBindings, argTypes, evaluateParameterValue);
 	if (refinedKey != instIt->first) {
@@ -149,10 +208,10 @@ bool ensureSectionInstantiationInferred(
 		node.key() = refinedKey;
 		auto insertResult = section->instantiations.insert(std::move(node));
 		requireCompilerInvariant(insertResult.inserted, "Refined instantiation key collided with existing entry");
+		parseContext.refineInstantiationStorageScope(section, instantiationKey, refinedKey);
 	}
 	// The body and its trial metadata must survive together. A child context
 	// owns constants, groupings and callable selections until its caller commits.
-	if (context.trial)
-		callerContext->absorbTrialResultsFrom(context);
+	noteInferenceProduct(inst, context);
 	return inst.returnType.isDeduced();
 }

@@ -3,13 +3,13 @@
 #include "compileTimeValue.h"
 #include "compiler.h"
 #include "expression.h"
-#include "pathUtils.h"
 #include "pattern/patternReference.h"
 #include "patternMatch.h"
 #include "patternTreeNode.h"
 #include "section.h"
 #include "sectionType.h"
 #include "semanticTokens.h"
+#include "sourceExpressionFacts.h"
 #include "sourceFile.h"
 #include "syntaxConfig.h"
 #include "textDocument.h"
@@ -85,83 +85,20 @@ static Section *findOwningVariableSection(Section *fromSection, VariableReferenc
 	return nullptr;
 }
 
-static bool directExpressionHasConstant(const ParseContext &context, const VariableReference *reference) {
-	if (!reference)
+static bool hasStoredConstantAtSource(const ParseContext &context, const ::Range &range, const std::string &name) {
+	if (!context.hasCompleted(ParseContext::CompilationStage::InferredTypes) || !range.line)
 		return false;
-	for (CodeLine *line : context.codeLines) {
-		if (!line || !line->expression)
-			continue;
-		bool found = false;
-		visitExpressionTree(line->expression, [&](Expression *expression) {
-			found = expression->kind == Expression::Kind::Variable && expression->variable == reference &&
-					isCompileTimeKnown(expression->compileTimeValue);
-			return found;
-		});
-		if (found)
-			return true;
-	}
-	return false;
-}
-
-static bool hasStoredConstantValue(const ParseContext &context, const VariableReference *reference) {
-	if (!reference)
-		return false;
-	if (directExpressionHasConstant(context, reference))
-		return true;
-	VariableReference *definition = reference->definition ? reference->definition : const_cast<VariableReference *>(reference);
-	if (directExpressionHasConstant(context, definition))
-		return true;
-
-	Section *startSection = reference->range.line ? reference->range.line->section : nullptr;
-	Section *ownerSection = findOwningVariableSection(startSection, definition, reference->name);
-	Section *section = ownerSection ? ownerSection : startSection;
+	const Expression *root = range.line->expression;
+	if (const Expression *expression = sourceVariableExpressionAt(root, range.sourceStart()))
+		return sourceExpressionHasConstant(expression);
+	// A signature parameter is described by its instance, outside body expressions.
+	Section *owner = findOwningVariableSection(range.line->section, nullptr, name);
+	Section *section = sourceInstantiationOwner(owner);
 	if (!section)
 		return false;
-	bool matchesOwnedDefinition = false;
-	if (ownerSection) {
-		auto variableIt = ownerSection->variables.find(reference->name);
-		matchesOwnedDefinition = variableIt != ownerSection->variables.end() && variableIt->second;
-	}
-	for (const auto &[argTypes, inst] : section->instantiations) {
-		(void)argTypes;
-		if (inst.body && inst.body->compileTimeValueForReference(reference).has_value())
-			return true;
-		if (inst.body && inst.body->compileTimeValueForReference(definition).has_value())
-			return true;
-		if (matchesOwnedDefinition) {
-			auto paramIt = inst.constantParameterValues.find(reference->name);
-			if (paramIt != inst.constantParameterValues.end() && isCompileTimeKnown(paramIt->second))
-				return true;
-		}
-	}
-	return false;
-}
-
-static bool isCompileTimeVariableReference(const ParseContext &context, const VariableReference *reference) {
-	return hasStoredConstantValue(context, reference);
-}
-
-static bool isCompileTimeVariableByName(const ParseContext &context, const ::Range &range) {
-	if (!range.line || !range.line->section)
-		return false;
-	const std::string name = std::string(range.subString);
-	Section *owner = findOwningVariableSection(range.line->section, nullptr, name);
-	if (!owner)
-		return false;
-	auto variableIt = owner->variables.find(name);
-	if (variableIt == owner->variables.end() || !variableIt->second)
-		return false;
-	VariableReference *definition = variableIt->second->definition;
-	if (!definition)
-		return false;
-	if (directExpressionHasConstant(context, definition))
-		return true;
-	for (const auto &[argTypes, inst] : owner->instantiations) {
-		(void)argTypes;
-		if (inst.body && inst.body->compileTimeValueForReference(definition).has_value())
-			return true;
-		auto paramIt = inst.constantParameterValues.find(name);
-		if (paramIt != inst.constantParameterValues.end() && isCompileTimeKnown(paramIt->second))
+	for (const auto &[key, instance] : section->instantiations) {
+		auto parameter = instance.constantParameterValues.find(name);
+		if (parameter != instance.constantParameterValues.end() && isCompileTimeKnown(parameter->second))
 			return true;
 	}
 	return false;
@@ -328,7 +265,8 @@ std::vector<SemanticToken> collectLiveLineSemanticTokens(
 					escaped = false;
 				}
 			}
-			tokens.push_back({static_cast<int>(start), static_cast<int>(std::min(i, code.size())), SemanticTokenType::String, 0}
+			tokens.push_back(
+				{static_cast<int>(start), static_cast<int>(std::min(i, code.size())), SemanticTokenType::String, 0}
 			);
 			continue;
 		}
@@ -362,16 +300,19 @@ std::vector<SemanticToken> collectLiveLineSemanticTokens(
 static std::vector<std::string_view> splitLines(std::string_view text);
 
 std::vector<std::vector<SemanticToken>>
-collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCount, bool suppressOnFileErrors) {
+collectSemanticTokens(ParseContext &context, const SourceFile &source, bool suppressOnFileErrors) {
+	const std::string &sourceKey = source.canonicalPath;
+	int lineCount = source.lineCount();
 	if (!context.hasCompleted(ParseContext::CompilationStage::AnalyzedSections))
 		return {};
 	const bool hasFunctionPatterns = context.hasCompleted(ParseContext::CompilationStage::ResolvedFunctionPatterns);
 	const bool hasAllPatterns = context.hasCompleted(ParseContext::CompilationStage::ResolvedPatterns);
 
 	if (suppressOnFileErrors) {
-		bool hasErrors = std::any_of(context.diagnostics.begin(), context.diagnostics.end(), [&uri](const ::Diagnostic &d) {
+		bool hasErrors =
+			std::any_of(context.diagnostics.begin(), context.diagnostics.end(), [&sourceKey](const ::Diagnostic &d) {
 			return d.level == ::Diagnostic::Level::Error && d.range.line &&
-				   pathutil::toAbsoluteUri(d.range.line->sourceFile->uri) == uri;
+				   d.range.line->sourceFile->canonicalPath == sourceKey;
 		});
 		if (hasErrors)
 			return {};
@@ -379,11 +320,11 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 
 	SemanticTokenBuilder builder(lineCount);
 	using MappedRange = std::pair<SourceLocation, SourceLocation>;
-	auto mappedRangeForUri = [&uri](const ::Range &range) -> std::optional<MappedRange> {
+	auto mappedRangeForUri = [&sourceKey](const ::Range &range) -> std::optional<MappedRange> {
 		SourceLocation mappedStart = range.sourceStart();
 		SourceLocation mappedEnd = range.sourceEnd();
-		if (!mappedStart.sourceFile || !mappedEnd.sourceFile || pathutil::toAbsoluteUri(mappedStart.sourceFile->uri) != uri ||
-			pathutil::toAbsoluteUri(mappedEnd.sourceFile->uri) != uri ||
+		if (!mappedStart.sourceFile || !mappedEnd.sourceFile || mappedStart.sourceFile->canonicalPath != sourceKey ||
+			mappedEnd.sourceFile->canonicalPath != sourceKey ||
 			mappedStart.sourceFileLineIndex != mappedEnd.sourceFileLineIndex)
 			return std::nullopt;
 		return MappedRange{mappedStart, mappedEnd};
@@ -423,7 +364,7 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 						continue;
 					addMappedTokenWithModifiers(
 						*mappedRange, SemanticTokenType::Variable,
-						semanticTokenModifiers(ref->isDefinition(), isCompileTimeVariableReference(context, ref))
+						semanticTokenModifiers(ref->isDefinition(), hasStoredConstantAtSource(context, ref->range, ref->name))
 					);
 				}
 			}
@@ -446,7 +387,9 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 		case ParseContext::SourceTokenKind::Variable:
 			addTokenWithModifiers(
 				annotation.range, SemanticTokenType::Variable,
-				semanticTokenModifiers(false, isCompileTimeVariableByName(context, annotation.range))
+				semanticTokenModifiers(
+					false, hasStoredConstantAtSource(context, annotation.range, std::string(annotation.range.subString))
+				)
 			);
 			break;
 		case ParseContext::SourceTokenKind::Number:
@@ -489,7 +432,8 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 				addTokenWithModifiers(
 					expr->range, SemanticTokenType::Variable,
 					semanticTokenModifiers(
-						expr->variable->isDefinition(), isCompileTimeVariableReference(context, expr->variable)
+						expr->variable->isDefinition(),
+						context.hasCompleted(ParseContext::CompilationStage::InferredTypes) && sourceExpressionHasConstant(expr)
 					)
 				);
 			}
@@ -500,7 +444,7 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 	};
 
 	for (CodeLine *line : context.codeLines) {
-		if (pathutil::toAbsoluteUri(line->sourceFile->uri) != uri || !line->expression ||
+		if (line->sourceFile->canonicalPath != sourceKey || !line->expression ||
 			(!hasAllPatterns && (!hasFunctionPatterns || !isInsidePatternDefinition(line))))
 			continue;
 		tokenizeExpression(line->expression, 0);
@@ -509,7 +453,7 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 	for (CodeLine *line : context.codeLines) {
 		const SyntaxConfig &syntax = syntaxConfigForSourceFile(context, line->sourceFile);
 		std::optional<std::string_view> importPath = extractDirectiveArgument(line->patternText, syntax.importKeyword);
-		if (pathutil::toAbsoluteUri(line->sourceFile->uri) != uri || !importPath)
+		if (line->sourceFile->canonicalPath != sourceKey || !importPath)
 			continue;
 		std::string_view importKeyword = line->patternText.substr(0, syntax.importKeyword.length());
 		addToken(::Range(line, importKeyword), SemanticTokenType::Keyword, false);
@@ -527,22 +471,13 @@ collectSemanticTokens(ParseContext &context, const std::string &uri, int lineCou
 	}
 
 	for (CodeLine *line : context.codeLines) {
-		if (pathutil::toAbsoluteUri(line->sourceFile->uri) != uri || !line->sectionOpening || line->synthetic)
+		if (line->sourceFile->canonicalPath != sourceKey || !line->sectionOpening || line->synthetic)
 			continue;
 		addToken(::Range(line, line->rightTrimmedText), SemanticTokenType::Section, false);
 	}
 
-	lsp::SourceFile *authoredSource = nullptr;
-	for (CodeLine *line : context.codeLines) {
-		if (line->sourceFile && pathutil::toAbsoluteUri(line->sourceFile->uri) == uri) {
-			authoredSource = line->sourceFile;
-			break;
-		}
-	}
-	if (!authoredSource)
-		return builder.tokenLines();
-	const SyntaxConfig &syntax = syntaxConfigForSourceFile(context, authoredSource);
-	std::vector<std::string_view> authoredLines = splitLines(authoredSource->content);
+	const SyntaxConfig &syntax = syntaxConfigForSourceFile(context, &source);
+	std::vector<std::string_view> authoredLines = splitLines(source.content);
 	for (int lineIndex = 0; lineIndex < lineCount && lineIndex < static_cast<int>(authoredLines.size()); lineIndex++) {
 		std::string_view line = authoredLines[static_cast<size_t>(lineIndex)];
 		size_t commentPos = findCommentStart(line, syntax.commentPrefix);
@@ -714,9 +649,7 @@ std::string renderTaggedSemanticTokens(ParseContext &context, const std::string 
 	if (!sourceFile)
 		return {};
 
-	std::vector<std::string_view> lines = splitLines(sourceFile->content);
-	std::vector<std::vector<SemanticToken>> tokensByLine =
-		collectSemanticTokens(context, pathutil::toAbsoluteUri(path), static_cast<int>(lines.size()), suppressOnFileErrors);
+	std::vector<std::vector<SemanticToken>> tokensByLine = collectSemanticTokens(context, *sourceFile, suppressOnFileErrors);
 	return renderTaggedSemanticTokensFromData(sourceFile->content, encodeSemanticTokens(tokensByLine, *sourceFile));
 }
 

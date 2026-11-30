@@ -8,23 +8,30 @@
 #include "patternElement.h"
 #include "patternTreeNode.h"
 #include "replacementSection.h"
+#include "sourceReferenceOrder.h"
 #include "transformedPattern.h"
 #include "type.h"
 #include "variable.h"
 #include "llvm/Support/Process.h"
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <functional>
 #include <iostream>
 #include <list>
 #include <queue>
 #include <ranges>
+#include <span>
 #include <sstream>
 #include <stack>
 #include <tuple>
 #include <unordered_set>
 
 namespace {
+using ResolutionClock = std::chrono::steady_clock;
+double resolutionMilliseconds(ResolutionClock::time_point start) {
+	return std::chrono::duration<double, std::milli>(ResolutionClock::now() - start).count();
+}
 enum class ClassPropertyAccessorSyntax {
 	NonPossessive,
 	SingularPossessive,
@@ -101,6 +108,8 @@ static PatternDefinition *createClassPropertyPatternDefinition(
 	return definition;
 }
 
+#include "generatedPropertyBody.inl"
+
 static void generateClassPropertyPatterns(ParseContext &context) {
 	std::vector<ClassSection *> classSections;
 	std::function<void(Section *)> collectClasses = [&](Section *section) {
@@ -115,6 +124,7 @@ static void generateClassPropertyPatterns(ParseContext &context) {
 		ClassDefinition *classDefinition = classSection->classDefinition;
 		for (const FieldDefinition &field : classDefinition->fields) {
 			auto *accessorSection = new FunctionSection(context.mainSection);
+			accessorSection->declarationProducer = classSection;
 			accessorSection->isFlex = true;
 			accessorSection->isLocal = classSection->isLocal;
 			createClassPropertyPatternDefinition(
@@ -136,31 +146,11 @@ static void generateClassPropertyPatterns(ParseContext &context) {
 			);
 			replacementSection->codeLines.push_back(bodyLine);
 
-			auto *intrinsic = new Expression();
-			intrinsic->kind = Expression::Kind::IntrinsicCall;
-			intrinsic->intrinsicName = "property";
-			intrinsic->range = Range(bodyLine, bodyLine->fullText);
-
-			auto *intrinsicName = new Expression();
-			intrinsicName->kind = Expression::Kind::Literal;
-			intrinsicName->literalValue = std::string("property");
-			intrinsicName->range = intrinsic->range;
-			intrinsic->arguments.push_back(intrinsicName);
-
-			auto *instance = new Expression();
-			instance->kind = Expression::Kind::Variable;
-			instance->range = intrinsic->range;
-			instance->variable = context.createVariableReference(instance->range, "instance");
-			intrinsic->arguments.push_back(instance);
-			replacementSection->addVariableReference(context, instance->variable);
-
-			auto *propertyName = new Expression();
-			propertyName->kind = Expression::Kind::Literal;
-			propertyName->literalValue = field.name;
-			propertyName->range = intrinsic->range;
-			intrinsic->arguments.push_back(propertyName);
-
-			bodyLine->expression = intrinsic;
+			auto *receiver = context.createVariableReference(Range(bodyLine, bodyLine->fullText), "instance");
+			replacementSection->addVariableReference(context, receiver);
+			auto product = std::make_unique<GeneratedPropertyBody>(context, *accessorSection, *bodyLine, *receiver, field.name);
+			bodyLine->expression.defer(*product);
+			context.sourceSyntaxProducts.push_back(std::move(product));
 			bodyLine->resolved = true;
 		}
 	}
@@ -286,12 +276,6 @@ static std::string sectionTraceId(const Section *section) {
 	else
 		out << "@L?";
 	return out.str();
-}
-
-static void traceResolution(const std::string &message) {
-	if (!resolutionTraceEnabled())
-		return;
-	std::cerr << "[res] " << message << '\n';
 }
 
 static bool sectionContainsOrIsAncestorOf(Section *section, Section *candidate) {
@@ -502,7 +486,8 @@ definitionsHaveAmbiguousTypeDomainOverlap(const PatternDefinition &leftDefinitio
 						break;
 					}
 				}
-				pending.push_back({leftTransition.target, rightTransition.target, leftCanBeMoreSpecific, rightCanBeMoreSpecific}
+				pending.push_back(
+					{leftTransition.target, rightTransition.target, leftCanBeMoreSpecific, rightCanBeMoreSpecific}
 				);
 			}
 		}
@@ -585,12 +570,10 @@ static bool emitDefinitionConflicts(ParseContext &context) {
 
 	std::sort(conflicts.begin(), conflicts.end(), definitionConflictComesBefore);
 	const DefinitionConflict &conflict = conflicts.front();
-	const SyntaxConfig &syntax = syntaxConfigForRange(context, conflict.primary->range);
 	Diagnostic diagnostic(context, Diagnostic::Level::Error, "duplicate pattern definition", conflict.primary->range);
-	diagnostic.relatedInfo.push_back({
-		renderConfiguredMessage(syntax, "duplicate pattern definition related existing"),
-		conflict.related->range,
-	});
+	diagnostic.relatedInfo.push_back(configuredRelatedInfo(
+		context, conflict.primary->range, "duplicate pattern definition related existing", "message", conflict.related->range
+	));
 	appendImplicitPromotionDuplicateDetails(diagnostic, conflict.primary, conflict.related);
 	context.diagnostics.push_back(std::move(diagnostic));
 	return false;
@@ -731,26 +714,20 @@ static void appendUnusedLiteralParameterNotes(ParseContext &context, PatternRefe
 		return;
 	}
 
-	const SyntaxConfig &syntax = syntaxConfigForRange(context, reference->range());
 	for (PatternDefinition *definition : acceptedLiteralMatch->matchingDefinitions) {
 		std::vector<AcceptedLiteralDiagnosticInfo> infos =
 			collectAcceptedLiteralDiagnosticInfo(*acceptedLiteralMatch, definition);
 		if (infos.empty())
 			continue;
 		for (const AcceptedLiteralDiagnosticInfo &info : infos) {
-			diagnostic.relatedInfo.push_back(
-				{renderConfiguredMessage(
-					 syntax, "unresolved pattern", "related unused parameter candidate", {{"parameter", info.name}}
-				 ),
-				 info.range}
-			);
-			diagnostic.quickFixes.push_back({
-				renderConfiguredMessage(
-					syntax, "unresolved pattern", "quick fix unused parameter candidate", {{"parameter", info.name}}
-				),
-				info.range,
-				"{" + info.name + "}",
-			});
+			diagnostic.relatedInfo.push_back(configuredRelatedInfo(
+				context, reference->range(), "unresolved pattern", "related unused parameter candidate", info.range,
+				{{"parameter", info.name}}
+			));
+			diagnostic.quickFixes.push_back(configuredDiagnosticFix(
+				context, reference->range(), "unresolved pattern", "quick fix unused parameter candidate", info.range,
+				"{" + info.name + "}", {{"parameter", info.name}}
+			));
 		}
 		break;
 	}
@@ -848,4 +825,11 @@ findAlternativePatternSuggestion(PatternReference *reference, PatternMatch *matc
 
 #include "patternPrecedence.inl"
 #include "patternResolutionExpansion.inl"
+#define TRACE_RESOLUTION(...)                                                                                                  \
+	do {                                                                                                                       \
+		if (resolutionTraceEnabled())                                                                                          \
+			std::cerr << "[res] " << (__VA_ARGS__) << '\n';                                                                    \
+	} while (false)
+#include "patternResolutionBodyDemand.inl"
 #include "patternResolutionMatching.inl"
+#undef TRACE_RESOLUTION

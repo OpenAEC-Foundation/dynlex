@@ -1,4 +1,6 @@
 #include "native.h"
+#include "compilerInstallation.h"
+#include "fileOutput.h"
 #include "nativeLibraries.h"
 #include "nativeTarget.h"
 #include "targetOptions.h"
@@ -10,6 +12,9 @@
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FileUtilities.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/TargetSelect.h"
@@ -116,32 +121,12 @@ bool resolveNativeTargetConfiguration(
 	return true;
 }
 
-struct NativeInstallation {
-	std::filesystem::path prefix;
-	bool installed = false;
-};
-
-NativeInstallation nativeInstallation() {
-	const std::filesystem::path executable = llvm::sys::fs::getMainExecutable(
-		nullptr, reinterpret_cast<void *>(reinterpret_cast<std::uintptr_t>(&nativeInstallation))
-	);
-	const std::filesystem::path prefix = executable.parent_path().parent_path();
-	const std::filesystem::path installedRuntime =
-		prefix / DYNLEX_RUNTIME_LIBRARY_INSTALL_DIR / DYNLEX_RUNTIME_LIBRARY_FILENAME;
-	return {prefix, std::filesystem::exists(installedRuntime)};
-}
-
 std::filesystem::path runtimeLibraryPath() {
 	static const std::filesystem::path path = [] {
-		const NativeInstallation installation = nativeInstallation();
-		const std::filesystem::path installedPath =
-			installation.prefix / DYNLEX_RUNTIME_LIBRARY_INSTALL_DIR / DYNLEX_RUNTIME_LIBRARY_FILENAME;
+		const CompilerInstallation &installation = compilerInstallation();
 		if (installation.installed)
-			return installedPath;
-		const std::filesystem::path buildPath(DYNLEX_RUNTIME_LIBRARY_BUILD_PATH);
-		if (std::filesystem::exists(buildPath))
-			return buildPath;
-		return installedPath;
+			return installation.prefix / DYNLEX_RUNTIME_LIBRARY_INSTALL_DIR / DYNLEX_RUNTIME_LIBRARY_FILENAME;
+		return std::filesystem::path(DYNLEX_RUNTIME_LIBRARY_BUILD_PATH);
 	}();
 	return path;
 }
@@ -155,7 +140,7 @@ struct WindowsToolchain {
 };
 
 WindowsToolchain windowsToolchain() {
-	const NativeInstallation installation = nativeInstallation();
+	const CompilerInstallation &installation = compilerInstallation();
 	if (installation.installed) {
 		const std::filesystem::path root = installation.prefix / DYNLEX_WINDOWS_TOOLCHAIN_INSTALL_DIR;
 		return {
@@ -176,7 +161,7 @@ WindowsToolchain windowsToolchain() {
 
 #ifdef __APPLE__
 std::optional<std::filesystem::path> macosDependencyDirectory() {
-	const NativeInstallation installation = nativeInstallation();
+	const CompilerInstallation &installation = compilerInstallation();
 	if (!installation.installed)
 		return std::nullopt;
 	return installation.prefix / DYNLEX_MACOS_DEPENDENCY_INSTALL_DIR;
@@ -360,11 +345,10 @@ void addNativeEmissionError(ParseContext &context, std::string message) {
 	context.diagnostics.push_back(std::move(diagnostic));
 }
 
-std::string defaultNativeObjectPath(const ParseContext &context) {
-	std::string outputPath = context.options.inputPath;
-	if (outputPath.ends_with(".dl"))
-		outputPath.resize(outputPath.size() - 3);
-	return outputPath + ".o";
+std::string defaultNativeOutputStem(std::string inputPath) {
+	if (inputPath.ends_with(".dl"))
+		inputPath.resize(inputPath.size() - 3);
+	return inputPath;
 }
 
 } // namespace
@@ -402,6 +386,14 @@ bool emitNativeObjectModule(ParseContext &context, llvm::Module &module, const s
 		}
 
 		passManager.run(module);
+		dest.close();
+		if (dest.has_error()) {
+			context.addDiagnostic(Diagnostic(
+				context, Diagnostic::Level::Error, "failed to write object file", Range(), "error", dest.error().message()
+			));
+			dest.clear_error();
+			return false;
+		}
 	}
 
 	if (!objectCopyProgram)
@@ -443,14 +435,60 @@ bool emitNativeObjectModule(ParseContext &context, llvm::Module &module, const s
 	return true;
 }
 
-bool emitNativeObject(ParseContext &context) {
-	const std::string objectPath =
-		context.options.outputPath.empty() ? defaultNativeObjectPath(context) : context.options.outputPath;
-	return emitNativeObjectModule(context, *context.llvmModule, objectPath);
+std::string nativeObjectPath(const ParseContext::Options &options) {
+	return options.outputPath.empty() ? defaultNativeOutputStem(options.inputPath) + ".o" : options.outputPath;
+}
+
+bool writeNativeObject(ParseContext &context, std::string_view bytes) {
+	return writeFileOutput(
+		context, nativeObjectPath(context.options), bytes, "failed to open object file", "failed to write object file"
+	);
+}
+
+bool emitNativeObject(ParseContext &context, std::string *emittedBytes) {
+	std::string path = nativeObjectPath(context.options);
+	const bool stream = path == "-";
+	llvm::FileRemover removeTemporary;
+	if (stream) {
+		// Object writers seek, and ELF debug post-processing needs a named file.
+		llvm::SmallString<256> temporary;
+		if (std::error_code error = llvm::sys::fs::createTemporaryFile("dynlex-object", "o", temporary)) {
+			addNativeEmissionError(context, "cannot create temporary object: " + error.message());
+			return false;
+		}
+		removeTemporary.setFile(temporary);
+		path = temporary.str().str();
+	}
+	if (!emitNativeObjectModule(context, *context.llvmModule, path))
+		return false;
+	if (stream || emittedBytes) {
+		auto buffer = llvm::MemoryBuffer::getFile(path, false, false);
+		if (!buffer) {
+			addNativeEmissionError(context, "cannot read emitted object: " + buffer.getError().message());
+			return false;
+		}
+		llvm::StringRef bytes = (*buffer)->getBuffer();
+		if (stream && !writeNativeObject(context, bytes))
+			return false;
+		if (emittedBytes)
+			emittedBytes->assign(bytes.data(), bytes.size());
+	}
+	return true;
 }
 
 bool emitNativeExecutable(ParseContext &context) {
-	return emitNativeExecutableWithObjects(context, {}, {context.requiredLibraries.begin(), context.requiredLibraries.end()});
+	return emitNativeExecutableWithObjects(context, {}, orderedNativeLibraries(context.requiredLibraries));
+}
+
+std::string nativeExecutablePath(const ParseContext::Options &options) {
+	if (!options.outputPath.empty())
+		return options.outputPath;
+	std::string path = defaultNativeOutputStem(options.inputPath);
+#ifdef _WIN32
+	if (llvm::sys::path::extension(path).empty())
+		path += ".exe";
+#endif
+	return path;
 }
 
 bool emitNativeExecutableWithObjects(
@@ -483,14 +521,7 @@ bool emitNativeExecutableWithObjects(
 	}
 
 	// Determine output path
-	std::string outputPath = context.options.outputPath;
-	if (outputPath.empty()) {
-		// Remove .dl extension if present
-		outputPath = context.options.inputPath;
-		if (outputPath.ends_with(".dl")) {
-			outputPath = outputPath.substr(0, outputPath.size() - 3);
-		}
-	}
+	std::string outputPath = nativeExecutablePath(context.options);
 
 	// Create object file path
 	std::string objectPath = outputPath + ".o";
@@ -512,12 +543,52 @@ bool emitNativeExecutableWithObjects(
 		commandStorage.push_back("-Wl,-rpath,@executable_path");
 	}
 #endif
+	llvm::FileRemover responseCleanup;
 	if (objectPaths.empty())
 		commandStorage.push_back(objectPath);
-	else
-		commandStorage.insert(commandStorage.end(), objectPaths.begin(), objectPaths.end());
+	else if (objectPaths.size() == 1)
+		commandStorage.push_back(objectPaths.front());
+	else {
+		llvm::SmallString<256> responsePath;
+		int descriptor;
+		if (std::error_code error = llvm::sys::fs::createTemporaryFile("dynlex-objects", "rsp", descriptor, responsePath)) {
+			pushPlainError("failed to create linker response file: " + error.message());
+			return false;
+		}
+		responseCleanup.setFile(responsePath);
+		llvm::raw_fd_ostream response(descriptor, true);
+		for (const std::string &path : objectPaths) {
+			response << '"';
+			for (char character : path) {
+#ifdef _WIN32
+				// Forward slashes are accepted by both Windows response parsers.
+				if (character == '\\')
+					character = '/';
+#endif
+				if (character == '\\' || character == '"')
+					response << '\\';
+				response << character;
+			}
+			response << "\"\n";
+		}
+		response.close();
+		if (response.has_error()) {
+			std::string message = response.error().message();
+			response.clear_error();
+			pushPlainError("failed to write linker response file: " + message);
+			return false;
+		}
+		commandStorage.push_back("@" + responsePath.str().str());
+	}
 	commandStorage.push_back("-o");
 	commandStorage.push_back(outputPath);
+#ifdef _WIN32
+	if (llvm::sys::path::extension(outputPath).empty()) {
+		// Clang adds .exe to a suffixless -o before invoking the MinGW linker.
+		// The linker takes the last output argument, which preserves the requested name.
+		commandStorage.insert(commandStorage.end(), {"-Xlinker", "-o", "-Xlinker", outputPath});
+	}
+#endif
 
 	if (context.options.emitDebugInfo)
 		commandStorage.push_back("-g");
