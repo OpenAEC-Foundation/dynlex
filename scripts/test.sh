@@ -750,6 +750,16 @@ if [[ "$suite" == required ]]; then
     wait "$incremental_worker" || exit "$?"
 fi
 
+if [[ "$suite" == required ]]; then
+    # Keep these short edit sequences ahead of fixture fanout while the
+    # independent source-only guard runs against the checkout.
+    start_test_group data_declarations run_auxiliary_test \
+        "data_declaration_cache" 30 python3 -B "$SCRIPT_DIR/test_data_declaration_cache.py" "$COMPILER"
+    data_declarations_worker=$test_group_worker
+    run_auxiliary_test "elf_binary_guard" 10 python3 -B "$SCRIPT_DIR/test_no_elf_binaries.py"
+    wait "$data_declarations_worker" || exit "$?"
+fi
+
 # Run fixtures concurrently with the independent auxiliary checks in the short gate.
 # Integration checks keep their existing single-group memory budget.
 if [[ "$suite" == required ]]; then
@@ -762,19 +772,11 @@ elif [[ "$suite" == integration ]]; then
     run_fixture_tests
 fi
 
-if [[ "$suite" == required ]]; then
-    # Cache-edit checks use private projects and caches. Start them before the
-    # serial auxiliary checks so their subprocess startup stays off that tail.
-    start_test_group data_declarations run_auxiliary_test \
-        "data_declaration_cache" 30 python3 -B "$SCRIPT_DIR/test_data_declaration_cache.py" "$COMPILER"
-    data_declarations_worker=$test_group_worker
-fi
 for group in base dependencies native; do
     run_auxiliary_test "incremental_regression_$group" 600 \
         python3 -B "$SCRIPT_DIR/test_incremental_compilation.py" "$PROJECT_DIR" "--regression-$group"
 done
 
-run_auxiliary_test "elf_binary_guard" 10 python3 -B "$SCRIPT_DIR/test_no_elf_binaries.py"
 run_auxiliary_test "dl_file_discovery" 10 python3 -B "$SCRIPT_DIR/test_dl_files.py"
 run_auxiliary_test "fixture_compile_budget" 10 python3 -B "$SCRIPT_DIR/test_fixture_options.py"
 run_auxiliary_test "required_focus" 10 python3 -B "$SCRIPT_DIR/test_required_focus.py"

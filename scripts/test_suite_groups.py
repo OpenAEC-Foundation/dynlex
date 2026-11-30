@@ -91,13 +91,19 @@ if name == 'incremental_compilation':
     raise SystemExit(0)
 if not (root/'incremental-finished').exists():
     raise SystemExit('parallel work started before the short incremental check finished')
-if name not in ('data_declaration_cache','ordinary'): raise SystemExit(0)
+if name not in ('data_declaration_cache','elf_binary_guard'):
+    if not (root/'data-finished').exists():
+        raise SystemExit('fixture fanout started before the short cache-edit check finished')
+    raise SystemExit(0)
 (root/(name+'-started')).touch()
-other='ordinary' if name=='data_declaration_cache' else 'data_declaration_cache'
+other='elf_binary_guard' if name=='data_declaration_cache' else 'data_declaration_cache'
 deadline=time.monotonic()+5
 while not (root/(other+'-started')).exists():
     if time.monotonic()>deadline: raise SystemExit('cache-edit checks did not overlap ordinary auxiliary work')
     time.sleep(0.01)
+if name == 'data_declaration_cache':
+    time.sleep(0.2)
+    (root/'data-finished').touch()
 ''')
         rendezvous = root / "rendezvous.py"
         rendezvous.write_text('''import sys,time
@@ -118,8 +124,8 @@ TEST_OUTPUT_DIR=$1
 PYTHON=$2
 passed=11; failed=7; skipped=9; test_output="parent"; failures=(parent)
 '''
-        # The short incremental check finishes before compiler fanout. Cache
-        # edits still rendezvous with ordinary auxiliary work after that phase.
+        # Short cache checks finish before fixture fanout. Cache edits still
+        # rendezvous with the independent binary-guard check during that phase.
         start = source.index('if [[ "$suite" == required ]]; then\n    start_test_group incremental ')
         plan = source[start:source.index('for group in base dependencies native; do', start)]
         scheduled = '''
@@ -141,7 +147,7 @@ printf '%s/%s/%s\n' "$passed" "$failed" "$skipped"
         result = run_suite_script(shell, root, "required-worker-plan",
                                   setup + helpers + scheduled + plan + joined, sys.executable)
         assert result.returncode == 0, result.stderr
-        assert result.stdout == "3/0/0\n", result.stdout
+        assert result.stdout == "4/0/0\n", result.stdout
         check = '''
 run_fixture_tests() {
     "$PYTHON" "$TEST_OUTPUT_DIR/rendezvous.py" "$TEST_OUTPUT_DIR" fixture || return
