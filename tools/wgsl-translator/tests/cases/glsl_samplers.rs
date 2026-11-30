@@ -8,6 +8,31 @@ use std::{
 
 struct Workspace(PathBuf);
 
+#[test]
+fn nested_unreachable_switch_preserves_common_output() {
+    let work = Workspace::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let source = root.join("tests/runtime/graphics_shaders/nested_switch_join.spvasm");
+    let binary = work.0.join("join.spv");
+    run(Command::new("spirv-as").args(["--target-env", "vulkan1.3"])
+        .arg(source).arg("-o").arg(&binary));
+    run(Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&binary));
+    let bytes = fs::read(binary).unwrap();
+    let (module, _) = parse_and_validate(&bytes).unwrap();
+    let output = module.global_variables.iter()
+        .find(|(_, variable)| variable.name.as_deref() == Some("output_color")).unwrap().0;
+    let stores: usize = module.functions.iter().map(|(_, function)| {
+        function.body.iter().filter(|statement| match statement {
+            naga::Statement::Store { pointer, .. } => matches!(function.expressions[*pointer],
+                naga::Expression::GlobalVariable(variable) if variable == output),
+            _ => false,
+        }).count()
+    }).sum();
+    assert_eq!(stores, 1, "The common color output was captured inside a conditional arm");
+    translate(&bytes).unwrap();
+    translate_glsl(&bytes, ShaderStage::Fragment).unwrap();
+}
+
 impl Workspace {
     fn new() -> Self {
         let unique = SystemTime::now()

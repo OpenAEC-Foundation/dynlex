@@ -90,6 +90,12 @@ ${test.body}
         shaders.push({ name: `${test.name} browser`, expected: test.expected, ...translator.translateBoth(bytes, "fragment") });
       }
     }
+    const joined = path.join(directory, "nested-switch.spv");
+    execFileSync("spirv-as", ["--target-env", "vulkan1.3",
+      path.join(project, "tests/runtime/graphics_shaders/nested_switch_join.spvasm"), "-o", joined]);
+    execFileSync("spirv-val", ["--target-env", "vulkan1.3", joined]);
+    shaders.push({name:"nested switch with an unreachable default",expected:[255,64,191,191],
+      ...translator.translateBoth(await readFile(joined),"fragment")});
     return shaders;
   } finally {
     await rm(directory, { recursive: true, force: true });

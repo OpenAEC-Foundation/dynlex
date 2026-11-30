@@ -1,0 +1,54 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %coord %out
+OpExecutionMode %main OriginUpperLeft
+OpName %out "output_color"
+OpDecorate %coord BuiltIn FragCoord
+OpDecorate %out Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%input = OpTypePointer Input %vec
+%output = OpTypePointer Output %vec
+%coord = OpVariable %input Input
+%out = OpVariable %output Output
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%f1 = OpConstant %float 1
+%f2 = OpConstant %float 2
+%dark = OpConstant %float 0.25
+%light = OpConstant %float 0.75
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%pixel = OpLoad %vec %coord
+%x = OpCompositeExtract %float %pixel 0
+%sky = OpFOrdLessThan %bool %x %f1
+OpSelectionMerge %done None
+OpBranchConditional %sky %sky_arm %terrain
+%sky_arm = OpLabel
+OpBranch %join
+%terrain = OpLabel
+%land = OpFOrdLessThan %bool %x %f2
+%material = OpSelect %uint %land %zero %one
+OpSelectionMerge %terrain_join None
+OpSwitch %material %impossible 0 %land_arm 1 %water_arm
+%land_arm = OpLabel
+OpBranch %terrain_join
+%water_arm = OpLabel
+OpBranch %terrain_join
+%impossible = OpLabel
+OpUnreachable
+%terrain_join = OpLabel
+%terrain_color = OpPhi %float %dark %land_arm %light %water_arm
+OpBranch %join
+%join = OpLabel
+%shade = OpPhi %float %f1 %sky_arm %terrain_color %terrain_join
+%color = OpCompositeConstruct %vec %shade %shade %shade %f1
+OpStore %out %color
+OpBranch %done
+%done = OpLabel
+OpReturn
+OpFunctionEnd
