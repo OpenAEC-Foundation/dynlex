@@ -33,6 +33,7 @@ print lines (drive succeeded), drive's path and drive's identity
 
 set network to the normalized workspace file URI for "file://server/share/a%20b" using the Windows path style
 print lines (network succeeded) and network's path
+ignore @intrinsic("call", "libc", "fflush", an integer, 0 as a pointer)
 
 set target to root joined with "target" using native's value
 set link to root joined with "alias" using native's value
@@ -55,9 +56,11 @@ run command and set creation to it
 if creation failed:
     print line creation's standard error
 print line creation's exit code
+ignore @intrinsic("call", "libc", "fflush", an integer, 0 as a pointer)
 set uri to the file URI for link's value interpreted as a native path
 set linked to the normalized workspace file URI for uri's value inside root
 print lines (linked succeeded) and (linked's failure reason)
+ignore @intrinsic("call", "libc", "fflush", an integer, 0 as a pointer)
 
 remove the filesystem tree at root and set cleanup to it
 print line cleanup succeeded

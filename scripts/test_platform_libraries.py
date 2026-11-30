@@ -23,6 +23,7 @@ def main():
     failed = results.failed
     for script, seconds, arguments in (
         ("test_native_abi_tools.py", 10, []),
+        ("test_process_windows_lifecycle.py", 20, [str(compiler)]),
         ("test_native_pointer_calls.py", 20, [str(compiler)]),
         ("test_native_atomics.py", 30, [str(compiler)]),
         ("test_json_integer64.py", 30, [str(compiler)]),
