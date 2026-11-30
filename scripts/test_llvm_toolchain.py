@@ -11,7 +11,7 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PROJECT_DIR / "scripts"
 PINNED_REPOSITORY = "https://github.com/OpenAEC-Foundation/llvm-project.git"
-PINNED_REVISION = "102332db2c124acd59d44b3463d12d9c2da218a7"
+PINNED_REVISION = "5bd80996805552ae907c6e7d8190f27a3983b706"
 PINNED_SCHEMA = "2"
 BASH_EXECUTABLE = os.environ.get("DYNLEX_TEST_BASH")
 if not BASH_EXECUTABLE:
