@@ -49,6 +49,7 @@ collect_required_tests() {
         collect_test_group "fixture_$partition" "${fixture_workers[$partition]}" || status=$?
     done
     collect_test_group incremental "$incremental_worker" || status=$?
+    collect_test_group toolchain "$toolchain_worker" || status=$?
     collect_test_group data_declarations "$data_declarations_worker" || status=$?
     return "$status"
 }
