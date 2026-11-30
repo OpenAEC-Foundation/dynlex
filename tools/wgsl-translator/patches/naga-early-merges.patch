@@ -28,7 +28,7 @@
 +                    selection_merge_block = Some(continuation);
 --- /dev/null
 +++ b/src/front/spv/early_merges.rs
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,342 @@
 +//! Find implicit selection reconvergence before building lexical Naga bodies.
 +//!
 +//! A declared selection merge need not be its header's immediate postdominator.
@@ -46,6 +46,7 @@
 +    label: u32,
 +    successors: Vec<u32>,
 +    merge: Option<u32>,
++    unreachable: bool,
 +}
 +
 +fn instructions(mut words: &[u32]) -> Result<Vec<&[u32]>, Error> {
@@ -95,7 +96,12 @@
 +    let mut successors = Vec::with_capacity(exit + 1);
 +    let mut reverse = vec![Vec::new(); exit + 1];
 +    for (index, block) in blocks.iter().enumerate() {
-+        let targets: Vec<_> = if block.successors.is_empty() {
++        // OpUnreachable has no defined execution which can leave the function.
++        // Keep genuine returns/kills as exits; exclude undefined switch defaults
++        // from the reverse graph used to prove shared continuations.
++        let targets: Vec<_> = if block.unreachable {
++            Vec::new()
++        } else if block.successors.is_empty() {
 +            vec![exit]
 +        } else {
 +            block
@@ -284,6 +290,12 @@
 +                    _ => unreachable!(),
 +                }
 +            }
++            255 if in_function => {
++                if instruction.len() != 1 {
++                    return Err(Error::InvalidWordCount);
++                }
++                blocks.last_mut().ok_or(Error::InvalidOperand)?.unreachable = true;
++            }
 +            _ => {}
 +        }
 +    }
@@ -302,16 +314,17 @@
 +                    label,
 +                    successors: vec![11, 12],
 +                    merge: Some(30),
++                    ..Default::default()
 +                },
 +                11 | 12 => Block {
 +                    label,
 +                    successors: vec![20],
-+                    merge: None,
++                    ..Default::default()
 +                },
 +                20 => Block {
 +                    label,
 +                    successors: vec![30],
-+                    merge: None,
++                    ..Default::default()
 +                },
 +                30 => Block {
 +                    label,
@@ -342,5 +355,19 @@
 +        let mut result = FastHashMap::default();
 +        analyze_function(&blocks, &mut result).unwrap();
 +        assert!(result.is_empty());
++    }
++
++    #[test]
++    fn unreachable_switch_default_does_not_hide_a_shared_join() {
++        let mut blocks = diamond(&[10, 11, 12, 20, 30]);
++        blocks[2].successors.push(40);
++        blocks.push(Block {
++            label: 40,
++            unreachable: true,
++            ..Default::default()
++        });
++        let mut result = FastHashMap::default();
++        analyze_function(&blocks, &mut result).unwrap();
++        assert_eq!(result.get(&10), Some(&20));
 +    }
 +}

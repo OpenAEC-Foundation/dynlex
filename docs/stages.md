@@ -1270,6 +1270,8 @@ before assigning SPIR-V blocks to lexical bodies. An immediate postdominator
 before a declared selection merge is a shared continuation, even when the binary
 places it before one of its predecessors. Registering that join at the header
 prevents shared output stores from being captured by the first parsed arm.
+Unreachable switch defaults have no defined exit edge in this analysis; genuine
+returns and fragment kills keep their exit edges.
 The dependency archive digest and source patch are pinned in
 `metadata/SHADER_TRANSLATOR` and `tools/wgsl-translator/patches/`. Web builds
 prepare that source under `.cache/shader-translator/`; they never modify Cargo's

@@ -23,8 +23,11 @@ The added `early_merges.rs` computes immediate postdominators from complete
 function control-flow graphs. The frontend registers a proven earlier join as
 the header's continuation before parsing child bodies. The declared merge remains
 registered too. Early returns and loop exits keep their original boundaries.
-Analysis is iterative and independent of binary block ordering. Changes to
-existing upstream files are limited to input buffering, the analysis call and
+Analysis is iterative and independent of binary block ordering.
+`OpUnreachable` blocks do not create defined function exits, so impossible switch
+defaults cannot hide a shared continuation. Actual returns and fragment kills
+retain their exit edges.
+Changes to existing upstream files are limited to input buffering, the analysis call and
 continuation registration in `mod.rs` and `next_block.rs`.
 
 Regression coverage includes the translator's native tests, the compiler's
