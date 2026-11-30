@@ -199,6 +199,7 @@ jobs:
       - name: Validate editor document reads
         run: |
           python3 -B scripts/test_lsp_file_identity.py
+          python3 -B scripts/test_lsp_source_reads.py
           python3 -B scripts/test_lsp_incremental_config.py
         shell: bash
 

@@ -2584,6 +2584,8 @@ Equivalent open aliases must provide the same content for a compilation.
 Cursor queries normalize the requested identity once, and source mappings,
 tokens, symbols and completions compare the source's stored canonical path.
 Authored display URIs remain available independently of semantic identity.
+Document reads use the current provider for known imported files, including when
+semantic contexts are reused or an unrelated import is incomplete.
 
 The language server retains semantic contexts per main document and analysis
 profile. A new analysis request reloads configuration and validates actual source

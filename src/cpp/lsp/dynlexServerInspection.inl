@@ -840,11 +840,14 @@ std::optional<std::string> DynLexServer::onReadDocument(const TextDocumentIdenti
 		return openDocument->content;
 
 	ParseContext *context = findContextFor(params.uri);
-	if (!hasCompilationStage(context, ParseContext::CompilationStage::ImportedFiles))
+	if (!context)
 		return std::nullopt;
 	for (const auto &[_, sourceFile] : context->importedFiles) {
-		if (sourceFile && sourceFile->canonicalPath == sourceKey)
-			return sourceFile->content;
+		if (sourceFile && sourceFile->canonicalPath == sourceKey) {
+			LspFileSystem currentFiles(documents);
+			SourceFile *current = currentFiles.getFile(sourceKey);
+			return current ? std::optional<std::string>(current->content) : std::nullopt;
+		}
 	}
 	return std::nullopt;
 }
