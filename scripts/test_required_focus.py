@@ -30,6 +30,7 @@ failed=0
         "numeric_literals": ("required",),
         "class_layout": ("required",),
         "incremental_compilation": ("required",),
+        "incremental_required_schedule": ("required",),
         "incremental_cache_entries": ("required",),
         "pattern_precedence": ("required",),
         "associative_grouping": ("required",),
