@@ -1,0 +1,19 @@
+{
+  "formula": "llvm@20",
+  "version": "20.1.8",
+  "repository": "homebrew/core/llvm/20",
+  "bottles": {
+    "arm64": {
+      "tag": "arm64_sequoia",
+      "rebuild": 3,
+      "sha256": "48e3194b08189b6f0c629c2209f7c29a478ee11abc17024bb8b235d6bfacbc65",
+      "recipe": "https://github.com/Homebrew/homebrew-core/blob/3c452c3d7e1bdecedad876c7ae46a9c88bba47fe/Formula/l/llvm@20.rb"
+    },
+    "x86_64": {
+      "tag": "sonoma",
+      "rebuild": 2,
+      "sha256": "62c1cbffed8c724ef4201147e6bc80830e25456f465b09ec904731256741be09",
+      "recipe": "https://github.com/Homebrew/homebrew-core/blob/d7a830efec0d69558a39ab2d1f22fcd5f8d902d3/Formula/l/llvm@20.rb"
+    }
+  }
+}

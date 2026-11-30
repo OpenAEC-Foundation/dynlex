@@ -168,10 +168,27 @@ class MacOSDependencyInstallerTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "macOS installer requires a POSIX host")
     def test_existing_tools_are_not_reinstalled_or_upgraded(self) -> None:
         for cache_available in (False, True):
-            with self.subTest(cache_available=cache_available):
-                self._assert_existing_tools(cache_available)
+            for rustup_available in (False, True):
+                with self.subTest(cache_available=cache_available, rustup_available=rustup_available):
+                    self._assert_existing_tools(cache_available, rustup_available)
 
-    def _assert_existing_tools(self, cache_available: bool) -> None:
+    @unittest.skipIf(os.name == "nt", "macOS installer requires a POSIX host")
+    def test_activated_bootstrap_compilers_are_reused(self) -> None:
+        self._assert_existing_tools(False, True, active_compiler=True)
+        self._assert_existing_tools(False, True, active_compiler="generic")
+
+    @unittest.skipIf(os.name == "nt", "macOS installer requires a POSIX host")
+    def test_missing_bootstrap_compiler_uses_the_pinned_installer(self) -> None:
+        self._assert_existing_tools(False, True, bootstrap_available=False)
+
+    @unittest.skipIf(os.name == "nt", "Homebrew bootstrap installer requires a POSIX host")
+    def test_pinned_bootstrap_download_and_cache_contracts(self) -> None:
+        result = subprocess.run(["node", "--test", str(SCRIPT_DIR.parent / "tests/release/macos_bootstrap.mjs")],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _assert_existing_tools(self, cache_available: bool, rustup_available: bool, active_compiler=False,
+                               bootstrap_available=True) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-install-") as temporary_directory:
             root = Path(temporary_directory)
             bin_directory = root / "bin"
@@ -188,14 +205,22 @@ class MacOSDependencyInstallerTests(unittest.TestCase):
                 llvm_prefix / "bin" / "llvm-config",
                 "#!/bin/bash\nprintf '20.1.8\\n'\n",
             )
+            for name in ("clang", "clang++"):
+                version = "21.1.8" if active_compiler == "generic" else "20.1.8"
+                write_executable(llvm_prefix / "bin" / name, f"#!/bin/bash\nprintf 'clang version {version}\\n'\n")
+                if active_compiler:
+                    (bin_directory / (name if active_compiler == "generic" else f"{name}-20")).symlink_to(llvm_prefix / "bin" / name)
             write_executable(
                 rustup_prefix / "bin" / "rustup",
                 "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$RUSTUP_LOG\"\n",
             )
             write_executable(
                 bin_directory / "uname",
-                "#!/bin/bash\nprintf 'Darwin\\n'\n",
+                "#!/bin/bash\nif [[ \"${1-}\" == -m ]]; then printf 'arm64\\n'; else printf 'Darwin\\n'; fi\n",
             )
+            if rustup_available:
+                write_executable(bin_directory / "rustup",
+                                 "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$RUSTUP_LOG\"\n")
             write_executable(
                 bin_directory / "brew",
                 """#!/bin/bash
@@ -207,7 +232,7 @@ case "$1" in
         [[ "$2" == "llvm@20" ]]
         ;;
     list)
-        [[ "${@: -1}" == "freetype" ]]
+        [[ "${@: -1}" == "freetype" || ( "${@: -1}" == "llvm@20" && "$MOCK_BOOTSTRAP_INSTALLED" == yes ) ]]
         ;;
     install)
         printf 'install-upgrade=%s\n' "${HOMEBREW_NO_INSTALL_UPGRADE-}" >> "$BREW_LOG"
@@ -230,11 +255,16 @@ esac
 """,
             )
 
-            commands = ["cmake", "go", "node"]
+            commands = ["cmake", "go"]
             if cache_available:
                 commands.append("ccache")
             for command in commands:
                 write_executable(bin_directory / command, "#!/bin/bash\nexit 0\n")
+            bootstrap_log = root / "bootstrap.log"
+            write_executable(bin_directory / "node", """#!/bin/bash
+printf '%s\\n' "$*" >> "$BOOTSTRAP_LOG"
+printf '%s\\n' "$MOCK_ROOT/opt/llvm@20"
+""")
             # The isolated installation is not a Git checkout. Reporting success
             # without a repository path violates the toolchain discovery contract.
             write_executable(bin_directory / "git", "#!/bin/bash\nexit 1\n")
@@ -254,9 +284,10 @@ esac
             environment = os.environ.copy()
             environment.update({
                 "BREW_LOG": str(brew_log),
+                "BOOTSTRAP_LOG": str(bootstrap_log),
+                "MOCK_BOOTSTRAP_INSTALLED": "yes" if bootstrap_available else "no",
                 "GITHUB_ENV": str(github_env),
                 "GITHUB_PATH": str(github_path),
-                "HOME": str(root),
                 "LIBRARY_PATH": "/existing/lib",
                 "MOCK_ROOT": str(root),
                 "PATH": str(bin_directory),
@@ -280,15 +311,16 @@ esac
             self.assertEqual(
                 install_commands,
                 [
-                    "install llvm@20 nlohmann-json glfw vulkan-loader "
-                    "molten-vk rustup spirv-tools ninja",
+                    "install nlohmann-json glfw vulkan-loader molten-vk "
+                    + ("" if rustup_available else "rustup ") + "spirv-tools ninja",
                 ],
             )
             self.assertIn("install-upgrade=1", brew_commands)
 
             self.assertEqual(
                 github_path.read_text(encoding="utf-8"),
-                f"{llvm_prefix}/bin\n{rustup_prefix}/bin\n",
+                f"{bin_directory if active_compiler else llvm_prefix / 'bin'}\n"
+                f"{bin_directory if rustup_available else rustup_prefix / 'bin'}\n",
             )
             expected_library_path = (
                 f"{root}/opt/glfw/lib:{root}/opt/freetype/lib:"
@@ -299,6 +331,8 @@ esac
                 github_env.read_text(encoding="utf-8").splitlines(),
                 [
                     f"LIBRARY_PATH={expected_library_path}",
+                    f"DYNLEX_LLVM_BOOTSTRAP_CC={bin_directory / ('clang' if active_compiler == 'generic' else 'clang-20') if active_compiler else llvm_prefix / 'bin/clang'}",
+                    f"DYNLEX_LLVM_BOOTSTRAP_CXX={bin_directory / ('clang++' if active_compiler == 'generic' else 'clang++-20') if active_compiler else llvm_prefix / 'bin/clang++'}",
                 ],
             )
             self.assertEqual(
@@ -308,6 +342,10 @@ esac
                     "--target wasm32-unknown-unknown",
                 ],
             )
+            if not bootstrap_available:
+                self.assertIn("install-macos-bootstrap.mjs arm64 ", bootstrap_log.read_text())
+            else:
+                self.assertFalse(bootstrap_log.exists())
 
 if __name__ == "__main__":
     unittest.main()

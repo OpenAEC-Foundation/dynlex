@@ -122,6 +122,25 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  verify-macos-bootstrap:
+    if: ${{ !inputs.web_only }}
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install and exercise the pinned Intel bootstrap compiler
+        run: |
+          BOOTSTRAP_PREFIX="$(node scripts/install-macos-bootstrap.mjs "$(uname -m)" "$RUNNER_TEMP/dynlex-bootstrap")"
+          "$BOOTSTRAP_PREFIX/bin/clang++" --version
+          printf '%s\n' '#include <expected>' \
+            '#if !defined(__clang__) || __clang_major__ < 20' \
+            '#error DynLex requires Clang 20 or newer' '#endif' \
+            'int main() { std::expected<int, int> value = 0; return *value; }' \
+            | "$BOOTSTRAP_PREFIX/bin/clang++" -std=c++23 -x c++ - -o "$RUNNER_TEMP/dynlex-bootstrap-probe"
+          "$RUNNER_TEMP/dynlex-bootstrap-probe"
+
   build-and-test-macos:
     if: ${{ !inputs.web_only }}
     runs-on: macos-15
