@@ -48,6 +48,11 @@ def main():
                 assert values, "main document diagnostics were not published"
                 return values[-1]
 
+            def assert_document_content(path):
+                actual = session.request("dynlex/readDocument", {"uri": to_file_uri(path)})
+                expected = path.read_bytes().decode("utf-8")
+                assert actual == expected, (to_file_uri(path), actual, expected)
+
             def work_counts(evaluated, reused):
                 values = [json.loads(n["params"]["message"][len("incremental-lsp: "):])
                           for n in session.server_notifications if n.get("method") == "window/logMessage"
@@ -91,12 +96,12 @@ def main():
             helper.write_bytes(b"picked means: 11\r\n")
             change(config, text.replace("second", "third"), 3)
             work_counts(2, 0)
-            assert session.request("dynlex/readDocument", {"uri": to_file_uri(helper)}) == helper.read_bytes().decode("utf-8")
+            assert_document_content(helper)
             shadow = entry.parent / "shared.dl"
             shadow.write_bytes(b"picked means: 20\r\n")
             change(config, text.replace("second", "fourth"), 4)
             work_counts(2, 0)
-            assert session.request("dynlex/readDocument", {"uri": to_file_uri(shadow)}) == shadow.read_bytes().decode("utf-8")
+            assert_document_content(shadow)
 
             # A previously missing configuration can appear only in the editor.
             nearer = entry.parent / "config.dl"
@@ -119,7 +124,7 @@ def main():
             session.notify("textDocument/didClose", {"textDocument": {"uri": to_file_uri(shadow)}})
             session.request("dynlex/readDocument", {"uri": uri})
             work_counts(2, 0)
-            assert session.request("dynlex/readDocument", {"uri": to_file_uri(shadow)}) == shadow.read_bytes().decode("utf-8")
+            assert_document_content(shadow)
 
             change(config, text.replace('dynlex options:\n', 'dynlex options:\n    comment: "//"\n'), 5)
             work_counts(2, 0)
