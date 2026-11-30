@@ -181,6 +181,13 @@ jobs:
       - name: Compile installer smoke programs
         run: python3 scripts/test_release_fixtures.py
 
+      - name: Stage macOS runtime dependencies
+        run: |
+          STAGE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_ROOT"' EXIT
+          cmake --install build --prefix "$STAGE_ROOT/usr/local"
+          ./scripts/stage-macos-dependencies.sh "$STAGE_ROOT"
+
       - name: Incremental compiler regressions
         if: ${{ !cancelled() && steps.compiler-build.outcome == 'success' }}
         run: ./scripts/test.sh --compiler-regressions --run-only

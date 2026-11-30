@@ -15,7 +15,7 @@ case "$installation_root" in
     ;;
 esac
 
-for command in brew otool install_name_tool shasum; do
+for command in brew otool install_name_tool shasum python3; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "Error: required macOS dependency staging command is missing: $command" >&2
         exit 1
@@ -32,6 +32,7 @@ mkdir -p "$destination/licenses"
 bookkeeping="$(mktemp -d "${TMPDIR:-/tmp}/dynlex-macos-stage.XXXXXX")"
 trap 'rm -rf "$bookkeeping"' EXIT
 mapping_file="$bookkeeping/libraries.tsv"
+changes_file="$bookkeeping/dependency-changes.tsv"
 licensed_formulae="$bookkeeping/licensed-formulae.txt"
 manifest_entries="$bookkeeping/dependency-manifest.txt"
 : > "$mapping_file"
@@ -49,47 +50,12 @@ validate_field() {
     esac
 }
 
-mapping_destination() {
-    local source_path="$1"
-    awk -F '\t' -v source_path="$source_path" '
-        $1 == source_path {
-            if (found) {
-                exit 2
-            }
-            print $2
-            found = 1
-        }
-        END {
-            if (!found) {
-                exit 1
-            }
-        }
-    ' "$mapping_file"
-}
-
-add_mapping() {
+add_root() {
     local source_path="$1"
     local destination_name="$2"
-    local existing_source
 
     validate_field "$source_path" "macOS dependency path"
     validate_field "$destination_name" "macOS dependency destination name"
-    if mapping_destination "$source_path" >/dev/null 2>&1; then
-        echo "Error: duplicate macOS dependency source: $source_path" >&2
-        exit 1
-    fi
-    existing_source="$(
-        awk -F '\t' -v destination_name="$destination_name" '
-            $2 == destination_name {
-                print $1
-                exit
-            }
-        ' "$mapping_file"
-    )"
-    if [[ -n "$existing_source" ]]; then
-        echo "Error: macOS dependency basename collision: $destination_name" >&2
-        exit 1
-    fi
     printf '%s\t%s\n' "$source_path" "$destination_name" >> "$mapping_file"
 }
 
@@ -105,37 +71,13 @@ for source_path in "$glfw_source" "$freetype_source" "$vulkan_source" "$moltenvk
         exit 1
     fi
 done
-add_mapping "$glfw_source" "libglfw.dylib"
-add_mapping "$freetype_source" "libfreetype.dylib"
-add_mapping "$vulkan_source" "libvulkan.dylib"
-add_mapping "$moltenvk_source" "libMoltenVK.dylib"
+add_root "$glfw_source" "libglfw.dylib"
+add_root "$freetype_source" "libfreetype.dylib"
+add_root "$vulkan_source" "libvulkan.dylib"
+add_root "$moltenvk_source" "libMoltenVK.dylib"
 
-index=1
-while :; do
-    mapping_line="$(sed -n "${index}p" "$mapping_file")"
-    if [[ -z "$mapping_line" ]]; then
-        break
-    fi
-    source_path="${mapping_line%%$'\t'*}"
-    while IFS= read -r dependency; do
-        case "$dependency" in
-        /System/Library/*|/usr/lib/*) continue ;;
-        /*) ;;
-        *)
-            echo "Error: unsupported non-absolute macOS library dependency: $dependency" >&2
-            exit 1
-            ;;
-        esac
-        if [[ ! -f "$dependency" ]]; then
-            echo "Error: macOS library dependency is missing: $dependency" >&2
-            exit 1
-        fi
-        if ! mapping_destination "$dependency" >/dev/null 2>&1; then
-            add_mapping "$dependency" "$(basename "$dependency")"
-        fi
-    done < <(otool -L "$source_path" | tail -n +3 | sed -E 's/^[[:space:]]*([^[:space:]]+).*/\1/')
-    index=$((index + 1))
-done
+script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "$script_directory/macos_dependency_closure.py" "$mapping_file" "$changes_file"
 
 while IFS=$'\t' read -r source_path destination_name; do
     cp "$source_path" "$destination/$destination_name"
@@ -145,14 +87,11 @@ done < "$mapping_file"
 while IFS=$'\t' read -r source_path destination_name; do
     destination_path="$destination/$destination_name"
     install_name_tool -id "@rpath/$destination_name" "$destination_path"
-    while IFS= read -r dependency; do
-        if replacement_name="$(mapping_destination "$dependency" 2>/dev/null)"; then
-            install_name_tool \
-                -change "$dependency" "@loader_path/$replacement_name" \
-                "$destination_path"
-        fi
-    done < <(otool -L "$source_path" | tail -n +3 | sed -E 's/^[[:space:]]*([^[:space:]]+).*/\1/')
 done < "$mapping_file"
+while IFS=$'\t' read -r destination_name dependency replacement_name; do
+    install_name_tool -change "$dependency" "@loader_path/$replacement_name" \
+        "$destination/$destination_name"
+done < "$changes_file"
 
 record_artifact_metadata() {
     local source_path="$1"
