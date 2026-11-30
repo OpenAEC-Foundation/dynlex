@@ -3,14 +3,13 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from native_abi import C_SYMBOL_MACROS, exposed_symbol
+from native_abi import C_SYMBOL_MACROS, exposed_symbol, native_compiler
 
 
 LIBRARY_SOURCE = """\
@@ -303,7 +302,7 @@ def main() -> int:
         print(f"compiler not found: {compiler}", file=sys.stderr)
         return 2
     repo_root = Path(__file__).resolve().parent.parent
-    c_compiler = os.environ.get("CC", "cc")
+    c_compiler = native_compiler(compiler, "C")
     try:
         with tempfile.TemporaryDirectory(prefix="dynlex-atomics-") as temporary_directory:
             temporary = Path(temporary_directory)

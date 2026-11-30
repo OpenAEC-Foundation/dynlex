@@ -98,6 +98,9 @@ jobs:
       - name: Compile installer smoke programs
         run: python3 scripts/test_release_fixtures.py
 
+      - name: Platform library regressions
+        run: python3 -B scripts/test_platform_libraries.py build/dynlex
+
       - name: Incremental compiler regressions
         if: ${{ !cancelled() && steps.compiler-build.outcome == 'success' }}
         run: ./scripts/test.sh --compiler-regressions --run-only
@@ -132,6 +135,7 @@ jobs:
           node-version: 22
       - name: Install and exercise the pinned Intel bootstrap compiler
         run: |
+          brew update
           BOOTSTRAP_PREFIX="$(node scripts/install-macos-bootstrap.mjs "$(uname -m)" "$RUNNER_TEMP/dynlex-bootstrap")"
           "$BOOTSTRAP_PREFIX/bin/clang++" --version
           printf '%s\n' '#include <expected>' \
@@ -207,6 +211,9 @@ jobs:
           cmake --install build --prefix "$STAGE_ROOT/usr/local"
           ./scripts/stage-macos-dependencies.sh "$STAGE_ROOT"
 
+      - name: Platform library regressions
+        run: python3 -B scripts/test_platform_libraries.py build/dynlex
+
       - name: Incremental compiler regressions
         if: ${{ !cancelled() && steps.compiler-build.outcome == 'success' }}
         run: ./scripts/test.sh --compiler-regressions --run-only
@@ -275,6 +282,10 @@ jobs:
 
       - name: Compile installer smoke programs
         run: python3 scripts/test_release_fixtures.py
+        shell: bash
+
+      - name: Platform library regressions
+        run: python3 -B scripts/test_platform_libraries.py build/dynlex.exe
         shell: bash
 
       - name: Incremental compiler regressions

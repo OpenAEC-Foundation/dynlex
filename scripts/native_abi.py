@@ -1,6 +1,9 @@
 """Symbol discovery and C assembler labels for native ABI test callers."""
 
 import re
+import os
+from pathlib import Path
+import shutil
 
 
 C_SYMBOL_MACROS = """\
@@ -8,6 +11,34 @@ C_SYMBOL_MACROS = """\
 #define DYNLEX_STRINGIFY(value) DYNLEX_STRINGIFY_IMPL(value)
 #define DYNLEX_SYMBOL(name) DYNLEX_STRINGIFY(__USER_LABEL_PREFIX__) name
 """
+
+
+def native_compiler(compiler: Path, language: str) -> str:
+    variable = {"C": "CC", "CXX": "CXX"}[language]
+    explicit = os.environ.get(variable)
+    if explicit:
+        selected = shutil.which(explicit)
+        if selected is None:
+            raise RuntimeError(f"Explicit {variable} compiler is not executable: {explicit}")
+        return selected
+    cache = compiler.parent / "CMakeCache.txt"
+    if cache.is_file():
+        values = {}
+        for line in cache.read_text(encoding="utf-8").splitlines():
+            match = re.fullmatch(r"([A-Za-z0-9_]+):[^=]+=(.*)", line)
+            if match:
+                values[match[1]] = match[2]
+        if "DYNLEX_WINDOWS_TOOLCHAIN_ROOT" in values:
+            target = Path(values["DYNLEX_WINDOWS_TOOLCHAIN_ROOT"]) / "bin"
+            candidate = str(target / ("cc.exe" if language == "C" else "c++.exe"))
+        else:
+            candidate = values.get(f"CMAKE_{language}_COMPILER")
+        if candidate:
+            selected = shutil.which(candidate)
+            if selected is not None:
+                return selected
+    raise RuntimeError(f"Cannot find the configured native {language} compiler for {compiler}; "
+                       f"use its CMake build or set {variable} explicitly")
 
 
 def exposed_symbol(llvm_ir: str, function_name: str) -> str:

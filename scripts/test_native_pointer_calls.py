@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from native_abi import C_SYMBOL_MACROS, exposed_symbol
+from native_abi import C_SYMBOL_MACROS, exposed_symbol, native_compiler
 
 
 LIBRARY_SOURCE = """\
@@ -103,16 +103,6 @@ def require_failure(result: subprocess.CompletedProcess[str], expected: str) -> 
         raise RuntimeError(f"expected {expected!r} in compiler output:\n{output}")
 
 
-def resolve_c_compiler(compiler: Path) -> str:
-    cache_path = compiler.parent / "CMakeCache.txt"
-    if cache_path.is_file():
-        for line in cache_path.read_text(encoding="utf-8").splitlines():
-            match = re.fullmatch(r"CMAKE_C_COMPILER:[^=]+=(.+)", line)
-            if match and Path(match.group(1)).is_file():
-                return match.group(1)
-    return os.environ.get("CC", "cc")
-
-
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: test_native_pointer_calls.py <compiler>", file=sys.stderr)
@@ -123,7 +113,7 @@ def main() -> int:
         return 2
 
     repo_root = Path(__file__).resolve().parent.parent
-    c_compiler = resolve_c_compiler(compiler)
+    c_compiler = native_compiler(compiler, "C")
     try:
         with tempfile.TemporaryDirectory(prefix="dynlex-native-pointer-calls-") as temporary_directory:
             temporary = Path(temporary_directory)

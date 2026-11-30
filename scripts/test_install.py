@@ -293,6 +293,8 @@ printf '%s\\n' "$MOCK_ROOT/opt/llvm@20"
                 "PATH": str(bin_directory),
                 "RUSTUP_LOG": str(rustup_log),
             })
+            environment.pop("DYNLEX_LLVM_BOOTSTRAP_CC", None)
+            environment.pop("DYNLEX_LLVM_BOOTSTRAP_CXX", None)
 
             bash = shutil.which("bash")
             self.assertIsNotNone(bash)

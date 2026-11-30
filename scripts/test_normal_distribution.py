@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from native_abi import C_SYMBOL_MACROS, abi_symbols, one_symbol
+from native_abi import C_SYMBOL_MACROS, abi_symbols, one_symbol, native_compiler
 
 
 def fail(message: str) -> None:
@@ -27,9 +26,9 @@ def main() -> int:
         fail("usage: test_normal_distribution.py <compiler>")
     root = Path(__file__).resolve().parent.parent
     compiler = Path(sys.argv[1]).resolve()
-    cxx = shutil.which("c++")
-    if not compiler.is_file() or cxx is None:
-        fail("normal-distribution native tests require the compiler and c++")
+    if not compiler.is_file():
+        fail(f"compiler not found: {compiler}")
+    cxx = native_compiler(compiler, "CXX")
 
     with tempfile.TemporaryDirectory(prefix="dynlex-normal-native-") as temporary:
         output = Path(temporary)

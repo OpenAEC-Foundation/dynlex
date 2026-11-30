@@ -146,7 +146,10 @@ class FixtureRunnerTests(unittest.TestCase):
         self.assertIn('invalid exit status', self.run_partition().output)
         (fixture / 'expected_runtime_failure.txt').unlink()
         self.runtime_status['runtime'] = 124
-        self.assertIn('execution timed out', self.run_partition().output)
+        self.runtime_output['runtime'] = b'last completed operation\n'
+        timed_out = self.run_partition().output
+        self.assertIn('execution timed out', timed_out)
+        self.assertIn('last completed operation', timed_out)
 
     def test_result_transport_keeps_every_failure_and_output(self):
         self.fixture('failure', **{'expected.txt': 'wanted\n'})
