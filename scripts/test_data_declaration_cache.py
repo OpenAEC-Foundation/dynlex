@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Named data remains visible to function bodies across cached source edits."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,15 @@ def verify_edits(compiler, prefix, edits, options=()):
                     raise AssertionError((index, arguments, expected, result.returncode, result.stdout, result.stderr))
 
 
+def verify_cases(compiler, cases):
+    # A sequence owns its project/cache and keeps edits ordered. Different
+    # projects can overlap compiler and linker startup without sharing outputs.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(verify_edits, compiler, *case) for case in cases]
+        for future in futures:
+            future.result()
+
+
 def main():
     compiler = Path(sys.argv[1]).resolve()
     root = Path(__file__).resolve().parents[1]
@@ -31,8 +41,8 @@ def main():
     changed = original.replace('42', '43')
     changed_again = original.replace('42', '44')
     renamed = changed.replace('sample entry', 'another answer')
-    verify_edits(compiler, 'dynlex-declaration-cache-',
-                 [(text, '') for text in [original, changed, changed_again, renamed, renamed, original]])
+    cases = [('dynlex-declaration-cache-',
+              [(text, '') for text in [original, changed, changed_again, renamed, renamed, original]], ())]
     # A static value consumes both the declaration's arguments and the calls
     # that produced them, even when the reader's source and global type stay put.
     source = '''integer means: @intrinsic("type", "int", 32)
@@ -50,9 +60,9 @@ answer sample entry from initial:
 '''
     provider = source.replace('"return", 42', '"return", 43')
     argument = provider.replace('sample entry from initial:', 'sample entry from 44:')
-    verify_edits(compiler, 'dynlex-declaration-value-inputs-',
+    cases.append(('dynlex-declaration-value-inputs-',
                  [(source, '42\n'), (provider, '43\n'), (argument, '44\n'),
-                  (argument, '44\n'), (source, '42\n')])
+                  (argument, '44\n'), (source, '42\n')], ()))
     # Runtime-backed descriptions must keep one snapshot when readers are
     # reused, other declarations move, or the initializer changes.
     fixture = root / 'tests/required/data_section_cross_function_value/main.dl'
@@ -60,20 +70,21 @@ answer sample entry from initial:
     changed = original.replace('    1\n', '    2\n')
     reordered = changed.replace('numbers first palette:', 'numbers unused palette:\n    9\nnumbers first palette:')
     renamed = reordered.replace('first palette', 'new palette')
-    verify_edits(compiler, 'dynlex-snapshot-cache-',
+    cases.append(('dynlex-snapshot-cache-',
                  [(original, '1\n'), (changed, '2\n'), (reordered, '2\n'),
-                  (renamed, '2\n'), (renamed, '2\n'), (original, '1\n')], ['-O0'])
+                  (renamed, '2\n'), (renamed, '2\n'), (original, '1\n')], ['-O0']))
     original = (root / 'tests/required/data_section_main_flex_capture/main.dl').read_text()
     changed = original.replace('value: 42', 'value: 43')
     renamed = changed.replace('answer', 'named number')
     forward = (root / 'tests/required/data_section_main_flex_forward/main.dl').read_text()
-    verify_edits(compiler, 'dynlex-inline-data-cache-',
+    cases.append(('dynlex-inline-data-cache-',
                  [(original, '43\n'), (changed, '44\n'), (renamed, '44\n'),
-                  (forward, '43\n'), (original, '43\n')], ['-O0'])
+                  (forward, '43\n'), (original, '43\n')], ['-O0']))
     original = (root / 'tests/required/data_section_callback_snapshot/main.dl').read_text()
     renamed = original.replace('callback answer', 'another callback')
-    verify_edits(compiler, 'dynlex-callback-data-cache-',
-                 [(text, '1 1\n') for text in [original, renamed, renamed, original]], ['-O0'])
+    cases.append(('dynlex-callback-data-cache-',
+                 [(text, '1 1\n') for text in [original, renamed, renamed, original]], ['-O0']))
+    verify_cases(compiler, cases)
     print('Named data preserves static descriptions, snapshots and inline captures across cached edits, reordering and renames.')
 
 

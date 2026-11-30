@@ -43,6 +43,7 @@ TESTS_DIR=$1; TEST_OUTPUT_DIR=$1/output; COMPILER=$1/compiler.sh
 mkdir "$TEST_OUTPUT_DIR"
 export COMPILE_LOG=$1/compiled
 source "$2/test_fixture_options.sh"
+source "$2/test_suite_groups.sh"
 suite=required; is_windows=false; execution_timeout_scale=1
 RED=""; GREEN=""; YELLOW=""; KNOWN_FAILURES=""
 passed=0; failed=0; skipped=0; failures=(); test_output=""
@@ -59,10 +60,10 @@ run_with_timeout() { shift; "$@"; }
         fixtures.mkdir()
         for fixture in list(root.glob('*/main.dl')):
             fixture.parent.rename(fixtures / fixture.parent.name)
-        checks = '''
-(run_fixture_tests 0 2; [[ $failed == 0 ]]) & first=$!
-(run_fixture_tests 1 2; [[ $failed == 0 ]]) & second=$!
-wait "$first" && wait "$second"
+        start = source.index('if [[ "$suite" == required ]]; then\n    ', source.index('source "$SCRIPT_DIR/test_suite_groups.sh"'))
+        plan = source[start:source.index('elif [[ "$suite" == integration ]]; then', start)] + 'fi\n'
+        checks = '\n' + plan + '''
+for worker in "${fixture_workers[@]}"; do wait "$worker" || exit; done
 '''
         result = run_suite_script(shell, root, "fixture-partitions", setup + fixture_runner + checks,
                                   Path(__file__).parent.as_posix())
@@ -70,7 +71,7 @@ wait "$first" && wait "$second"
         rows = [line.split('|') for line in (root / 'compiled').read_text().splitlines()]
         assert sorted(Path(row[0]).parent.name for row in rows) == \
             ['alpha', 'beta', 'delta', 'epsilon', 'gamma'], 'fixtures were skipped or compiled twice'
-        assert len({Path(row[1]).parent for row in rows}) == 2, 'fixture workers share an executable path'
+        assert len({Path(row[1]).parent for row in rows}) == 4, 'four fixture workers must own distinct executable paths'
 
 
 def main():
@@ -234,10 +235,13 @@ printf 'failure:%s\n' "${failures[@]}"
 crashed() { return 17; }
 completed() { passed=2; test_output="completed output"; }
 passed=0; failed=0; skipped=0; test_output=""; failures=()
-start_test_group fixture crashed
-fixture_worker=$test_group_worker
-start_test_group fixture_parallel completed
-fixture_parallel_worker=$test_group_worker
+fixture_workers=()
+start_test_group fixture_0 crashed
+fixture_workers+=("$test_group_worker")
+for partition in 1 2 3; do
+    start_test_group "fixture_$partition" completed
+    fixture_workers+=("$test_group_worker")
+done
 start_test_group incremental completed
 incremental_worker=$test_group_worker
 start_test_group data_declarations completed
@@ -248,9 +252,9 @@ printf '%s/%s/%s\n' "$status" "$passed" "$test_output"
 '''
         result = run_suite_script(shell, root, "joined-suite-workers", setup + helpers + joins, sys.executable)
         assert result.returncode == 0, result.stderr
-        expected_join = "17/6/completed outputcompleted outputcompleted output\n"
+        expected_join = "17/10/" + "completed output" * 5 + "\n"
         assert result.stdout == expected_join, result.stdout
-        joins = joins.replace('start_test_group fixture crashed', 'start_test_group fixture completed') \
+        joins = joins.replace('start_test_group fixture_0 crashed', 'start_test_group fixture_0 completed') \
                      .replace('start_test_group data_declarations completed', 'start_test_group data_declarations crashed')
         result = run_suite_script(shell, root, "failed-cache-edit-worker", setup + helpers + joins, sys.executable)
         assert result.returncode == 0, result.stderr

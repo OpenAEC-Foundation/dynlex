@@ -167,6 +167,11 @@ class LinuxDependencyInstallerTests(unittest.TestCase):
 class MacOSDependencyInstallerTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "macOS installer requires a POSIX host")
     def test_existing_tools_are_not_reinstalled_or_upgraded(self) -> None:
+        for cache_available in (False, True):
+            with self.subTest(cache_available=cache_available):
+                self._assert_existing_tools(cache_available)
+
+    def _assert_existing_tools(self, cache_available: bool) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-install-") as temporary_directory:
             root = Path(temporary_directory)
             bin_directory = root / "bin"
@@ -225,7 +230,10 @@ esac
 """,
             )
 
-            for command in ("ccache", "cmake", "go", "node"):
+            commands = ["cmake", "go", "node"]
+            if cache_available:
+                commands.append("ccache")
+            for command in commands:
                 write_executable(bin_directory / command, "#!/bin/bash\nexit 0\n")
             # The isolated installation is not a Git checkout. Reporting success
             # without a repository path violates the toolchain discovery contract.

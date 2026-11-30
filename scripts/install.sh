@@ -199,7 +199,6 @@ install_macos_deps() {
     done
 
     local tool_formulas=(
-        ccache ccache
         cmake cmake
         ninja ninja
         git git

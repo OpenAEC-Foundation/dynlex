@@ -216,11 +216,7 @@ assert.match(
   releaseWorkflow,
   /smoke-linux:[\s\S]*graphics_window_should_close_boolean/,
 );
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*graphics_texture_resource_smoke\.dl[\s\S]*graphics-texture-resource/,
-);
-for (const smokeJob of ["smoke-linux", "smoke-windows", "smoke-macos"]) {
+for (const smokeJob of ["smoke-windows", "smoke-macos"]) {
   assert.match(
     releaseWorkflow,
     new RegExp(`${smokeJob}:[\\s\\S]*font_link_smoke\\.dl`),
@@ -230,30 +226,7 @@ for (const smokeJob of ["smoke-linux", "smoke-windows", "smoke-macos"]) {
     new RegExp(`${smokeJob}:[\\s\\S]*graphics_hidden_window_smoke\\.dl`),
   );
 }
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*font_render_smoke\.dl[\s\S]*xvfb-run[\s\S]*font-render/,
-);
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*sudo apt-get install --yes xvfb[\s\S]*mouse_input_smoke\.dl[\s\S]*xvfb-run[\s\S]*mouse-input/,
-);
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*graphics_scroll_callback_smoke\.dl[\s\S]*xvfb-run[\s\S]*graphics-scroll-callback/,
-);
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*graphics_keyboard_state_smoke\.dl[\s\S]*xvfb-run[\s\S]*graphics-keyboard-state/,
-);
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*graphics_window_application_state_smoke\.dl[\s\S]*xvfb-run[\s\S]*graphics-window-application-state/,
-);
-assert.match(
-  releaseWorkflow,
-  /smoke-linux:[\s\S]*graphics_hidden_window_smoke\.dl[\s\S]*xvfb-run[\s\S]*graphics-hidden-window/,
-);
+assert.match(releaseWorkflow, /smoke-linux:[\s\S]*sudo apt-get install --yes xvfb mesa-vulkan-drivers[\s\S]*test_release_fixtures\.py "\$DYNLEX_BIN" --run/);
 assert.match(releaseWorkflow, /CPACK_WIX_ARCHITECTURE/);
 assert.match(releaseWorkflow, /prepare-release-assets\.sh/);
 assert.match(releaseWorkflow, /workflow_dispatch:/);
@@ -348,7 +321,7 @@ assert.match(windowsDependencyInstaller, /rustup toolchain install \$rustVersion
 assert.match(buildDependencyInstaller, /wgsl-translator\/rust-toolchain\.toml/);
 assert.match(
   continuousIntegrationWorkflow,
-  /web-build-smoke:[\s\S]*name: Install dependencies[\s\S]*run: \.\/scripts\/install\.sh/,
+  /web-build-smoke:[\s\S]*name: Install dependencies[\s\S]*run: \|[\s\S]*prepare_ubuntu_ci\.sh[\s\S]*\.\/scripts\/install\.sh/,
 );
 assert.match(windowsToolchainStager, /libvulkan-1\.a/);
 assert.match(windowsToolchainStager, /vulkan-1\.lib/);

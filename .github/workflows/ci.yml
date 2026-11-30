@@ -52,7 +52,9 @@ jobs:
           key: llvm-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('metadata/LLVM_TOOLCHAIN', 'scripts/llvm_toolchain.sh') }}
 
       - name: Install dependencies
-        run: ./scripts/install.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./scripts/install.sh
 
       - name: Build pinned LLVM toolchain
         run: ./scripts/build_llvm.sh native
@@ -116,6 +118,9 @@ jobs:
 
       - name: Install dependencies
         run: ./scripts/install.sh
+
+      - name: Install compiler cache for CI
+        run: brew install ccache
 
       - name: Build pinned LLVM toolchain
         run: ./scripts/build_llvm.sh native
@@ -220,7 +225,9 @@ jobs:
           version: 6.0.3
 
       - name: Install dependencies
-        run: ./scripts/install.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./scripts/install.sh
 
       - name: Restore pinned LLVM toolchain
         id: llvm
@@ -256,7 +263,9 @@ jobs:
           key: llvm-source-${{ hashFiles('metadata/LLVM_TOOLCHAIN', 'scripts/llvm_toolchain.sh') }}
 
       - name: Install Launchpad packaging dependencies
-        run: ./packaging/launchpad/scripts/install-build-deps.sh
+        run: |
+          ./scripts/prepare_ubuntu_ci.sh
+          ./packaging/launchpad/scripts/install-build-deps.sh
 
       - name: Build unsigned Launchpad source package
         run: ./packaging/launchpad/scripts/build-source-package.sh --series noble --version "$(cat metadata/VERSION)+ci${{ github.run_number }}.g${GITHUB_SHA::7}"
