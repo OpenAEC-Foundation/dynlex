@@ -40,7 +40,7 @@ class ProcessRunnerContracts(unittest.TestCase):
         marker = self.root / 'started'
         command = [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).touch()', str(marker)]
         cases = [
-            ({'arguments_file': self.metadata('nul', b'bad\0value')}, 'NUL byte'),
+            ({'arguments_file': self.metadata('arguments-with-nul.bin', b'bad\0value')}, 'NUL byte'),
             ({'arguments_file': self.metadata('utf8', b'\xff')}, 'Invalid UTF-8'),
             ({'standard_input_file': self.metadata('stdin', b''),
               'standard_input_bytes_file': self.metadata('also-stdin', b'00')}, 'Only one'),
@@ -76,10 +76,11 @@ class ProcessRunnerContracts(unittest.TestCase):
             self.assertEqual(output, b'out\nerror\n')
 
     def test_default_input_is_eof_even_when_the_driver_input_is_open(self):
+        child = ("import os,sys; data=sys.stdin.buffer.read(); "
+                 "os.write(1,f'{len(data)} {sys.stdin.isatty()}'.encode()+bytes([10]))")
         script = ('import json,sys; from pathlib import Path; '
                   'from test_process_runner import run_command; '
-                  'status,output=run_command([sys.executable,"-c",'
-                  '"import sys; print(len(sys.stdin.buffer.read()),sys.stdin.isatty())"],2,Path(sys.argv[1])); '
+                  f'status,output=run_command([sys.executable,"-c",{child!r}],2,Path(sys.argv[1])); '
                   'print(json.dumps([status,output.decode()]))')
         with subprocess.Popen([sys.executable, '-c', script, str(self.root)],
                               cwd=Path(__file__).parent, stdin=subprocess.PIPE,
