@@ -38,6 +38,8 @@ jobs:
       REQUESTED_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v${{ inputs.version }}
 
       - uses: actions/setup-node@v7
         with:
@@ -45,18 +47,10 @@ jobs:
           cache: npm
           cache-dependency-path: vscode-extension/package-lock.json
 
-      - name: Validate approved version and branch
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
-            echo "Extension releases must run from master, not $GITHUB_REF." >&2
-            exit 1
-          fi
-          PACKAGE_VERSION="$(node -p "require('./vscode-extension/package.json').version")"
-          if [[ "$REQUESTED_VERSION" != "$PACKAGE_VERSION" ]]; then
-            echo "Approved version $REQUESTED_VERSION does not match package version $PACKAGE_VERSION." >&2
-            exit 1
-          fi
+      - name: Verify published native release and tag source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/verify-extension-release.sh
 
       - name: Install, test, and lint
         working-directory: vscode-extension
@@ -111,6 +105,8 @@ jobs:
       REQUESTED_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v${{ inputs.version }}
 
       - uses: actions/setup-node@v7
         with:
@@ -118,18 +114,10 @@ jobs:
           cache: npm
           cache-dependency-path: vscode-extension/package-lock.json
 
-      - name: Validate approved version and branch
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
-            echo "Extension releases must run from master, not $GITHUB_REF." >&2
-            exit 1
-          fi
-          PACKAGE_VERSION="$(node -p "require('./vscode-extension/package.json').version")"
-          if [[ "$REQUESTED_VERSION" != "$PACKAGE_VERSION" ]]; then
-            echo "Approved version $REQUESTED_VERSION does not match package version $PACKAGE_VERSION." >&2
-            exit 1
-          fi
+      - name: Verify published native release and tag source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/verify-extension-release.sh
 
       - name: Install, test, and lint
         working-directory: vscode-extension
