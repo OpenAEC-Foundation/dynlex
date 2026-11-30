@@ -24,6 +24,11 @@ collect_test_group() {
         echo "Test group $group exited with status $worker_status." >&2
         return "$worker_status"
     fi
+    collect_test_results "$TEST_OUTPUT_DIR/$group-results"
+}
+
+collect_test_results() {
+    local results_file="$1"
     local group_passed group_failed group_skipped group_output group_failure
     local group_failures=()
     {
@@ -34,7 +39,7 @@ collect_test_group() {
         while IFS= read -r -d '' group_failure; do
             group_failures+=("$group_failure")
         done
-    } < "$TEST_OUTPUT_DIR/$group-results" || return 1
+    } < "$results_file" || return 1
     passed=$((passed + group_passed))
     failed=$((failed + group_failed))
     skipped=$((skipped + group_skipped))

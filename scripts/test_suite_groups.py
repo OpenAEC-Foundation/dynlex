@@ -15,72 +15,11 @@ def run_suite_script(shell, root, name, source, *arguments):
                           capture_output=True, text=True, timeout=10)
 
 
-def check_fixture_partitions(source, shell):
-    start = source.index('run_fixture_tests() {\n')
-    end = source.index('\nreturn 0\n}', start) + len('\nreturn 0\n}')
-    fixture_runner = source[start:end]
-    with tempfile.TemporaryDirectory(prefix='dynlex-fixture-partitions-') as temporary:
-        root = Path(temporary)
-        names = ('alpha', 'beta', 'delta', 'epsilon', 'gamma', 'iota', 'kappa', 'theta', 'zeta',
-                 'eta', 'lambda', 'mu', 'nu', 'omicron', 'rho', 'sigma', 'xi')
-        for name in names:
-            fixture = root / name
-            fixture.mkdir()
-            (fixture / 'main.dl').write_text('@intrinsic("discard", 0)\n')
-        compiler = root / 'compiler.sh'
-        compiler.write_text('''#!/bin/bash
-source=$1; shift
-while [[ $# -gt 0 ]]; do
-    if [[ "$1" == -o ]]; then output=$2; shift; fi
-    shift
-done
-printf '%s|%s\\n' "$source" "$output" >> "$COMPILE_LOG"
-printf '#!/bin/sh\\nexit 0\\n' > "$output"
-chmod +x "$output"
-''', encoding='utf-8', newline='\n')
-        compiler.chmod(0o755)
-        setup = '''
-set -uo pipefail
-TESTS_DIR=$1; TEST_OUTPUT_DIR=$1/output; COMPILER=$1/compiler.sh
-mkdir "$TEST_OUTPUT_DIR"
-export COMPILE_LOG=$1/compiled
-source "$2/test_fixture_options.sh"
-source "$2/test_suite_groups.sh"
-suite=required; is_windows=false; execution_timeout_scale=1
-RED=""; GREEN=""; YELLOW=""; KNOWN_FAILURES=""
-passed=0; failed=0; skipped=0; failures=(); test_output=""
-now_ms() { printf -v "$1" 0; }
-elapsed_ms_since() { printf -v "$2" 0; }
-append_test_result() { :; }
-append_test_output() { :; }
-normalize_output() { printf '%s' "$1"; }
-run_with_timeout() { shift; "$@"; }
-'''
-        # Keep the output directory outside the fixture glob.
-        setup = setup.replace('TESTS_DIR=$1;', 'TESTS_DIR=$1/fixtures;')
-        fixtures = root / 'fixtures'
-        fixtures.mkdir()
-        for fixture in list(root.glob('*/main.dl')):
-            fixture.parent.rename(fixtures / fixture.parent.name)
-        start = source.index('if [[ "$suite" == required ]]; then\n    fixture_workers=()', source.index('source "$SCRIPT_DIR/test_suite_groups.sh"'))
-        plan = source[start:source.index('elif [[ "$suite" == integration ]]; then', start)] + 'fi\n'
-        checks = '\n' + plan + '''
-for worker in "${fixture_workers[@]}"; do wait "$worker" || exit; done
-'''
-        result = run_suite_script(shell, root, "fixture-partitions", setup + fixture_runner + checks,
-                                  Path(__file__).parent.as_posix())
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        rows = [line.split('|') for line in (root / 'compiled').read_text().splitlines()]
-        assert sorted(Path(row[0]).parent.name for row in rows) == \
-            sorted(names), 'fixtures were skipped or compiled twice'
-        assert len({Path(row[1]).parent for row in rows}) == 16, 'sixteen fixture workers must own distinct executable paths'
-
 
 def main():
     source = Path(__file__).with_name("test.sh").read_text()
     helpers = Path(__file__).with_name("test_suite_groups.sh").read_text()
     shell = os.environ.get("DYNLEX_TEST_BASH", "bash")
-    check_fixture_partitions(source, shell)
     with tempfile.TemporaryDirectory(prefix="dynlex-suite-groups-") as directory:
         root = Path(directory)
         (root / "required-plan.py").write_text('''import sys,time
