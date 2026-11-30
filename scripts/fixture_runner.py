@@ -138,7 +138,7 @@ def run_fixture(project, compiler, directory, output, suite, results):
     actual_output = normalize_output(actual_output).rstrip(b"\n")
     output_text = actual_output.decode("utf-8", "surrogateescape")
     if status == 124:
-        finish(False, "execution timed out")
+        finish(False, "execution timed out", f"  {output_text}" if output_text else "")
         return
     if status == 125:
         finish(False, "program terminated abnormally", f"  {output_text}" if output_text else "")

@@ -37,6 +37,8 @@ to get frame {C string:bytes} is rejected with status {integer:status} while han
     set passed to ((received's status = status) and (repeated's status = status))
     set passed to (passed and broken)
     set passed to (passed and closed succeeded)
+    if not passed:
+        print line formatted "Frame {bytes}: wanted {status}, received {received's status}, repeated {repeated's status}, broken {broken}, close {closed's status}: {closed's error message}"
     free received
     free repeated
     free connection

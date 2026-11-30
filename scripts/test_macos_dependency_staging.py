@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_macos_dependency_closure import DependencyClosureTests, LoadCommandTests
+
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 STAGING_SCRIPT = SCRIPT_DIRECTORY / "stage-macos-dependencies.sh"
@@ -38,6 +40,7 @@ class MacOSDependencyStagingTests(unittest.TestCase):
                 "glfw": ("3.4", "libglfw.3.dylib"),
                 "freetype": ("2.14.3", "libfreetype.6.dylib"),
                 "libpng": ("1.6.50", "libpng16.16.dylib"),
+                "brotli": ("1.2.1", "libbrotlidec.1.dylib"),
                 "vulkan-loader": ("1.4.357.0", "libvulkan.1.dylib"),
                 "molten-vk": ("1.4.2", "libMoltenVK.dylib"),
             }
@@ -64,6 +67,8 @@ class MacOSDependencyStagingTests(unittest.TestCase):
                 opt_link = homebrew / "opt" / formula
                 opt_link.parent.mkdir(exist_ok=True)
                 opt_link.symlink_to(formula_root)
+
+            (homebrew / "opt/brotli/lib/libbrotlicommon.1.dylib").write_bytes(b"common\n")
 
             molten_manifest = (
                 homebrew
@@ -98,18 +103,23 @@ printf '%s/opt/%s\\n' "$MOCK_HOMEBREW" "$2"
             write_executable(
                 mock_bin / "otool",
                 """#!/bin/bash
-if [[ "$1" != "-L" || $# -ne 2 ]]; then
+if [[ "$1" != "-arch" || "$3" != "-l" || $# -ne 4 ]]; then
     exit 2
 fi
-library="$2"
+library="$4"
 printf '%s:\\n' "$library"
-printf '\\t%s (compatibility version 1.0.0, current version 1.0.0)\\n' "$library"
+printf 'Load command 0\\n          cmd LC_ID_DYLIB\\n         name %s (offset 24)\\n' "$library"
 case "$(basename "$library")" in
     libfreetype.6.dylib)
-        printf '\\t%s/opt/libpng/lib/libpng16.16.dylib (compatibility version 1.0.0, current version 1.0.0)\\n' "$MOCK_HOMEBREW"
+        printf 'Load command 1\\n          cmd LC_LOAD_DYLIB\\n         name %s/opt/libpng/lib/libpng16.16.dylib (offset 24)\\n' "$MOCK_HOMEBREW"
+        printf 'Load command 2\\n          cmd LC_LOAD_DYLIB\\n         name %s/opt/brotli/lib/libbrotlidec.1.dylib (offset 24)\\n' "$MOCK_HOMEBREW"
+        ;;
+    libbrotlidec.1.dylib)
+        printf 'Load command 1\\n          cmd LC_LOAD_DYLIB\\n         name @rpath/libbrotlicommon.1.dylib (offset 24)\\n'
+        printf 'Load command 2\\n          cmd LC_RPATH\\n         path @loader_path/../lib (offset 12)\\n'
         ;;
 esac
-printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\\n'
+printf 'Load command 3\\n          cmd LC_LOAD_DYLIB\\n         name /usr/lib/libSystem.B.dylib (offset 24)\\n'
 """,
             )
             write_executable(
@@ -146,6 +156,8 @@ printf '%s\\n' "$*" >> "$INSTALL_NAME_TOOL_LOG"
                 sorted(path.name for path in destination.glob("*.dylib")),
                 [
                     "libMoltenVK.dylib",
+                    "libbrotlicommon.1.dylib",
+                    "libbrotlidec.1.dylib",
                     "libfreetype.dylib",
                     "libglfw.dylib",
                     "libpng16.16.dylib",
@@ -155,6 +167,7 @@ printf '%s\\n' "$*" >> "$INSTALL_NAME_TOOL_LOG"
             self.assertEqual(
                 sorted(path.name for path in (destination / "licenses").iterdir()),
                 [
+                    "brotli-LICENSE",
                     "freetype-LICENSE",
                     "glfw-LICENSE",
                     "libpng-LICENSE",
@@ -175,6 +188,14 @@ printf '%s\\n' "$*" >> "$INSTALL_NAME_TOOL_LOG"
 """,
             )
             expected_manifest_lines = {
+                (
+                    "libbrotlicommon.1.dylib\tbrotli\t1.2.1\t"
+                    f"lib/libbrotlicommon.1.dylib\t{expected_formula_hashes['brotli']}"
+                ),
+                (
+                    "libbrotlidec.1.dylib\tbrotli\t1.2.1\t"
+                    f"lib/libbrotlidec.1.dylib\t{expected_formula_hashes['brotli']}"
+                ),
                 (
                     "libfreetype.dylib\tfreetype\t2.14.3\t"
                     f"lib/libfreetype.6.dylib\t{expected_formula_hashes['freetype']}"
@@ -213,6 +234,10 @@ printf '%s\\n' "$*" >> "$INSTALL_NAME_TOOL_LOG"
             self.assertEqual(set(manifest_lines[2:]), expected_manifest_lines)
             self.assertIn(
                 "@loader_path/libpng16.16.dylib",
+                install_name_tool_log.read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "-change @rpath/libbrotlicommon.1.dylib @loader_path/libbrotlicommon.1.dylib",
                 install_name_tool_log.read_text(encoding="utf-8"),
             )
 

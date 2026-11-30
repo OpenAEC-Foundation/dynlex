@@ -46,6 +46,7 @@ New-Item -ItemType Directory -Path $destinationRuntime, $destinationVcpkgLicense
 
 foreach ($fileName in @(
     "cc.exe",
+    "c++.exe",
     "clang-$LlvmVersion.exe",
     "mingw32-common.cfg",
     "$TargetArchitecture-w64-windows-gnu.cfg",
@@ -53,7 +54,8 @@ foreach ($fileName in @(
     "libLLVM-$LlvmVersion.dll",
     "libclang-cpp.dll",
     "libc++.dll",
-    "libunwind.dll"
+    "libunwind.dll",
+    "libwinpthread-1.dll"
 )) {
     Copy-Item -Path (Join-Path $ToolchainRoot "bin\$fileName") -Destination $destinationBin
 }

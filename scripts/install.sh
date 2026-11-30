@@ -184,15 +184,38 @@ install_macos_deps() {
     fi
 
     brew update
-    if brew info "llvm@$CLANG_VERSION" >/dev/null 2>&1; then
-        BREW_LLVM_FORMULA="llvm@$CLANG_VERSION"
+    local bootstrap_cc="${DYNLEX_LLVM_BOOTSTRAP_CC:-}"
+    local bootstrap_cxx="${DYNLEX_LLVM_BOOTSTRAP_CXX:-}"
+    if [[ -n "$bootstrap_cc" || -n "$bootstrap_cxx" ]]; then
+        dynlex_resolve_bootstrap_compilers
+        bootstrap_cc="$DYNLEX_LLVM_BOOTSTRAP_CC"
+        bootstrap_cxx="$DYNLEX_LLVM_BOOTSTRAP_CXX"
     else
-        BREW_LLVM_FORMULA="llvm"
+        local compiler_name compiler_cxx_name compiler_major
+        for compiler_name in "clang-$CLANG_VERSION" clang; do
+            compiler_cxx_name="${compiler_name/clang/clang++}"
+            if command -v "$compiler_name" >/dev/null 2>&1 && command -v "$compiler_cxx_name" >/dev/null 2>&1; then
+                compiler_major="$("$compiler_name" --version | sed -n '1 s/.*clang version \([0-9][0-9]*\).*/\1/p')"
+                if [[ -n "$compiler_major" && "$compiler_major" -ge "$CLANG_VERSION" ]]; then
+                    bootstrap_cc="$(command -v "$compiler_name")"
+                    bootstrap_cxx="$(command -v "$compiler_cxx_name")"
+                    break
+                fi
+            fi
+        done
     fi
 
     local missing_formulas=()
     local formula
-    for formula in "$BREW_LLVM_FORMULA" nlohmann-json freetype glfw vulkan-loader molten-vk rustup spirv-tools; do
+    local formulas=(nlohmann-json freetype glfw vulkan-loader molten-vk)
+    local rustup_directory=""
+    if command -v rustup >/dev/null 2>&1; then
+        rustup_directory="$(dirname "$(command -v rustup)")"
+    else
+        formulas+=(rustup)
+    fi
+    formulas+=(spirv-tools)
+    for formula in "${formulas[@]}"; do
         if ! brew list --formula --versions "$formula" >/dev/null 2>&1; then
             missing_formulas+=("$formula")
         fi
@@ -218,22 +241,42 @@ install_macos_deps() {
     if [ ${#missing_formulas[@]} -gt 0 ]; then
         HOMEBREW_NO_INSTALL_UPGRADE=1 brew install "${missing_formulas[@]}"
     fi
-    BREW_LLVM_PREFIX="$(brew --prefix "$BREW_LLVM_FORMULA")"
-    BREW_RUSTUP_PREFIX="$(brew --prefix rustup)"
-    export PATH="$BREW_RUSTUP_PREFIX/bin:$PATH"
+    if [[ -z "$bootstrap_cc" ]]; then
+        local bootstrap_prefix
+        if brew list --formula --versions "llvm@$CLANG_VERSION" >/dev/null 2>&1; then
+            bootstrap_prefix="$(brew --prefix "llvm@$CLANG_VERSION")"
+        else
+            bootstrap_prefix="$(node "$SCRIPT_DIR/install-macos-bootstrap.mjs" "$(uname -m)" "$DYNLEX_LLVM_CACHE_DIR/bootstrap")"
+        fi
+        bootstrap_cc="$bootstrap_prefix/bin/clang"
+        bootstrap_cxx="$bootstrap_prefix/bin/clang++"
+    fi
+    DYNLEX_LLVM_BOOTSTRAP_CC="$bootstrap_cc"
+    DYNLEX_LLVM_BOOTSTRAP_CXX="$bootstrap_cxx"
+    dynlex_resolve_bootstrap_compilers
+    export DYNLEX_LLVM_BOOTSTRAP_CC DYNLEX_LLVM_BOOTSTRAP_CXX
+    local bootstrap_directory="$(dirname "$DYNLEX_LLVM_BOOTSTRAP_CC")"
+    if [[ -z "$rustup_directory" ]]; then
+        rustup_directory="$(brew --prefix rustup)/bin"
+    fi
+    export PATH="$bootstrap_directory:$rustup_directory:$PATH"
 
     BREW_LIBRARY_PATH="$(brew --prefix glfw)/lib:$(brew --prefix freetype)/lib:$(brew --prefix vulkan-loader)/lib:$(brew --prefix)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
     export LIBRARY_PATH="$BREW_LIBRARY_PATH"
     if [ -n "${GITHUB_PATH:-}" ]; then
-        printf '%s\n' "$BREW_LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+        printf '%s\n' "$bootstrap_directory" >> "$GITHUB_PATH"
     fi
     if [ -n "${GITHUB_ENV:-}" ]; then
         printf 'LIBRARY_PATH=%s\n' "$BREW_LIBRARY_PATH" >> "$GITHUB_ENV"
+        printf 'DYNLEX_LLVM_BOOTSTRAP_CC=%s\nDYNLEX_LLVM_BOOTSTRAP_CXX=%s\n' \
+            "$DYNLEX_LLVM_BOOTSTRAP_CC" "$DYNLEX_LLVM_BOOTSTRAP_CXX" >> "$GITHUB_ENV"
     fi
 
     echo ""
     echo "Add LLVM and Rust tools to PATH for this shell before building:"
-    echo "  export PATH=\"$BREW_LLVM_PREFIX/bin:$BREW_RUSTUP_PREFIX/bin:\$PATH\""
+    echo "  export PATH=\"$bootstrap_directory:$rustup_directory:\$PATH\""
+    printf '  export DYNLEX_LLVM_BOOTSTRAP_CC=%q\n  export DYNLEX_LLVM_BOOTSTRAP_CXX=%q\n' \
+        "$DYNLEX_LLVM_BOOTSTRAP_CC" "$DYNLEX_LLVM_BOOTSTRAP_CXX"
     echo "  export LIBRARY_PATH=\"$BREW_LIBRARY_PATH\""
     echo ""
     echo "Or add it permanently in your shell rc file."

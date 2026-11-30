@@ -804,13 +804,20 @@ int dynlex_platform_process_close_input(DynlexProcess *process) {
 
 int dynlex_platform_process_terminate(DynlexProcess *process) {
 	DynlexWindowsProcess *platform = process->platform;
+	if (process->termination_requested)
+		return 0;
 	if (TerminateProcess(platform->process, 1))
 		return 0;
 	DWORD error_number = GetLastError();
 	if (error_number == ERROR_ACCESS_DENIED) {
-		DWORD status = WaitForSingleObject(platform->process, 0);
+		// CreateProcess gives us termination rights. Access denied on this
+		// owned handle means exit is already underway; its asynchronous I/O
+		// teardown can still precede the process becoming signalled.
+		DWORD status = WaitForSingleObject(platform->process, INFINITE);
 		if (status == WAIT_OBJECT_0)
 			return mark_process_finished(process, platform);
+		dynlex_runtime_set_windows_error("Could not wait for exiting Windows process", GetLastError());
+		return -1;
 	}
 	dynlex_runtime_set_windows_error("Could not terminate Windows process", error_number);
 	return -1;
@@ -822,16 +829,10 @@ int dynlex_platform_process_cleanup(DynlexProcess *process) {
 	DynlexWindowsProcess *platform = process->platform;
 	close_handle(&platform->standard_input);
 	if (!process->finished) {
-		if (TerminateProcess(platform->process, 1))
+		if (dynlex_platform_process_terminate(process) != 0)
+			return -1;
+		if (!process->finished)
 			process->termination_requested = true;
-		else {
-			DWORD error_number = GetLastError();
-			DWORD status = WaitForSingleObject(platform->process, 0);
-			if (status != WAIT_OBJECT_0) {
-				dynlex_runtime_set_windows_error("Could not kill Windows process during cleanup", error_number);
-				return -1;
-			}
-		}
 	}
 	cancel_reader(platform, &platform->output_thread, &platform->standard_output);
 	cancel_reader(platform, &platform->error_thread, &platform->standard_error);

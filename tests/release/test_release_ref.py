@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_extension_release import ExtensionReleaseRefTests
+
 
 VERIFIER = Path(__file__).resolve().parents[2] / "scripts" / "verify-release-ref.sh"
 

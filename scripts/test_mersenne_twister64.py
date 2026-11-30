@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from native_abi import C_SYMBOL_MACROS, abi_symbols, one_symbol
+from native_abi import C_SYMBOL_MACROS, abi_symbols, one_symbol, configure_native_compiler
 
 
 def fail(message: str) -> None:
@@ -30,9 +29,7 @@ def main() -> int:
     compiler = Path(sys.argv[1]).resolve()
     if not compiler.is_file():
         fail(f"compiler not found: {compiler}")
-    cxx = shutil.which("c++")
-    if cxx is None:
-        fail("a C++ compiler is required for the native ABI corpus")
+    cxx = configure_native_compiler(compiler, "CXX")
 
     with tempfile.TemporaryDirectory(prefix="dynlex-mt64-native-") as temporary:
         output = Path(temporary)

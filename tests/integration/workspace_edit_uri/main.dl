@@ -34,18 +34,22 @@ print lines (drive succeeded), drive's path and drive's identity
 set network to the normalized workspace file URI for "file://server/share/a%20b" using the Windows path style
 print lines (network succeeded) and network's path
 
-set target to root joined with "target" using native's value
-set link to root joined with "alias" using native's value
+set target to root joined with "target & %DYNLEX_JUNCTION_EXPANSION% !^" using native's value
+set link to root joined with "alias & %DYNLEX_JUNCTION_EXPANSION% !^" using native's value
 create a directory tree at target's value
 if the process platform is Windows:
-    set command to a process command for "powershell.exe"
-    add "-NoLogo" as an argument to command
-    add "-NoProfile" as an argument to command
-    add "-NonInteractive" as an argument to command
-    add "-Command" as an argument to command
-    add "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:DYNLEX_LINK -Target $env:DYNLEX_TARGET | Out-Null" as an argument to command
-    set environment variable "DYNLEX_LINK" of command to link's value
-    set environment variable "DYNLEX_TARGET" of command to target's value
+    set command to a process command for "cmd.exe"
+    add "/D" as an argument to command
+    add "/V:OFF" as an argument to command
+    add "/C" as an argument to command
+    add "mklink" as an argument to command
+    add "/J" as an argument to command
+    add "%DYNLEX_LINK%" as an argument to command
+    add "%DYNLEX_TARGET%" as an argument to command
+    # Expand quoted path values once; embedded percent signs and shell characters stay literal.
+    set environment variable "DYNLEX_LINK" of command to formatted "\"{link's value}\""
+    set environment variable "DYNLEX_TARGET" of command to formatted "\"{target's value}\""
+    set environment variable "DYNLEX_JUNCTION_EXPANSION" of command to "must remain literal"
 else:
     set command to a process command for "ln"
     add "-s" as an argument to command
