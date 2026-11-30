@@ -168,9 +168,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-build-${{ matrix.architecture }}
-          path: |
-            build/windows-stage
-            build/CPackConfig.cmake
+          path: build/windows-stage
           if-no-files-found: error
 
   package-windows:
@@ -185,11 +183,7 @@ jobs:
       matrix:
         include:
           - architecture: x64
-            wix_architecture: x64
-            asset_id: windows-x64-msi
           - architecture: arm64
-            wix_architecture: arm64
-            asset_id: windows-arm64-msi
     steps:
       - uses: actions/checkout@v7
 
@@ -226,7 +220,7 @@ jobs:
           endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
-          files-folder: ${{ github.workspace }}\windows-build\windows-stage
+          files-folder: ${{ github.workspace }}\windows-build
           files-folder-filter: dll,exe
           files-folder-recurse: true
           file-digest: SHA256
@@ -241,7 +235,7 @@ jobs:
         run: |
           $payloadFiles = @(
             Get-ChildItem `
-              -Path "windows-build/windows-stage" `
+              -Path "windows-build" `
               -Recurse `
               -File `
               -Include "*.exe", "*.dll"
@@ -253,24 +247,13 @@ jobs:
 
       - name: Package MSI
         id: package
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          MSI_NAME="$(./scripts/release-asset.sh name '${{ matrix.asset_id }}')"
-          PACKAGE_BASENAME="${MSI_NAME%.msi}"
-          WIX_PATCH_FILE="$PWD/cmake/windows-installer-upgrades.xml"
-          test -f "$WIX_PATCH_FILE"
-          mkdir -p build
-          cpack --config windows-build/CPackConfig.cmake \
-            -G WIX \
-            -B build \
-            -D "CPACK_INSTALLED_DIRECTORIES=$PWD/windows-build/windows-stage;/" \
-            -D 'CPACK_INSTALL_CMAKE_PROJECTS=' \
-            -D CPACK_PACKAGE_FILE_NAME="$PACKAGE_BASENAME" \
-            -D "CPACK_WIX_PATCH_FILE=$WIX_PATCH_FILE" \
-            -D CPACK_WIX_ARCHITECTURE="${{ matrix.wix_architecture }}"
-          test -f "build/$MSI_NAME"
-          echo "name=$MSI_NAME" >> "$GITHUB_OUTPUT"
+          $package = ./scripts/package-windows-installer.ps1 `
+            -PayloadDirectory windows-build `
+            -Architecture "${{ matrix.architecture }}" `
+            -OutputDirectory build
+          "name=$([IO.Path]::GetFileName($package))" >> $env:GITHUB_OUTPUT
 
       - name: Verify Windows installer upgrade metadata
         shell: pwsh
