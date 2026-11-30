@@ -20,6 +20,8 @@ const continuousIntegrationWorkflow = fs.readFileSync(
   path.join(projectDirectory, ".github/workflows/ci.yml"),
   "utf8",
 );
+const packagingConfiguration = fs.readFileSync(new URL("../../cmake/Packaging.cmake", import.meta.url), "utf8");
+const windowsPackaging = fs.readFileSync(new URL("../../scripts/package-windows-installer.ps1", import.meta.url), "utf8");
 const cmakeConfiguration = fs.readFileSync(
   path.join(projectDirectory, "CMakeLists.txt"),
   "utf8",
@@ -159,14 +161,10 @@ assert.doesNotMatch(
   releaseWorkflow.match(/build-windows:[\s\S]*?(?=\n  package-windows:)/)?.[0] ?? "",
   /artifact-signing-action/,
 );
-assert.match(
-  releaseWorkflow,
-  /CPACK_INSTALLED_DIRECTORIES=\$PWD\/windows-build\/windows-stage;\/[\s\S]*CPACK_INSTALL_CMAKE_PROJECTS=/,
-);
-assert.match(
-  releaseWorkflow,
-  /WIX_PATCH_FILE="\$PWD\/cmake\/windows-installer-upgrades\.xml"[\s\S]*CPACK_WIX_PATCH_FILE=\$WIX_PATCH_FILE/,
-);
+assert.match(releaseWorkflow, /shell: pwsh[\s\S]*package-windows-installer\.ps1/);
+assert.doesNotMatch(releaseWorkflow, /windows-build\/CPackConfig\.cmake/);
+assert.match(windowsPackaging, /cmake -S[\s\S]*cmake\/windows-installer/);
+assert.match(windowsPackaging, /verify-windows-installer-payload\.ps1/);
 assert.match(releaseWorkflow, /lipo -create/);
 assert.match(releaseWorkflow, /lipo -verify_arch arm64 x86_64/);
 assert.match(releaseWorkflow, /stage-macos-dependencies\.sh/);
@@ -227,20 +225,20 @@ for (const smokeJob of ["smoke-windows", "smoke-macos"]) {
   );
 }
 assert.match(releaseWorkflow, /smoke-linux:[\s\S]*sudo apt-get install --yes xvfb mesa-vulkan-drivers[\s\S]*test_release_fixtures\.py "\$DYNLEX_BIN" --run/);
-assert.match(releaseWorkflow, /CPACK_WIX_ARCHITECTURE/);
+assert.match(windowsPackaging, /DYNLEX_WINDOWS_ARCHITECTURE/);
 assert.match(releaseWorkflow, /prepare-release-assets\.sh/);
 assert.match(releaseWorkflow, /workflow_dispatch:/);
 assert.match(releaseWorkflow, /github\.ref_type == 'tag'/);
 assert.match(releaseWorkflow, /gh release create[\s\S]*--draft/);
 assert.match(releaseWorkflow, /gh release edit[\s\S]*--draft=false/);
 assert.match(releaseWorkflow, /--jq \.immutable/);
-assert.match(cmakeConfiguration, /CPACK_PACKAGE_HOMEPAGE_URL "https:\/\/dynlex\.com"/);
+assert.match(packagingConfiguration, /CPACK_PACKAGE_HOMEPAGE_URL "https:\/\/dynlex\.com"/);
 assert.match(
   cmakeConfiguration,
   /install\(DIRECTORY \$\{CMAKE_SOURCE_DIR\}\/lib\/ DESTINATION \$\{CMAKE_INSTALL_DATADIR\}\/dynlex\/lib FILES_MATCHING PATTERN "\*\.dl"\)/,
 );
 assert.match(textureLibrary, /to get a graphics texture loaded from PPM file at path for \{pointer:window\}/);
-assert.match(cmakeConfiguration, /CPACK_DEBIAN_PACKAGE_DEPENDS/);
+assert.match(packagingConfiguration, /CPACK_DEBIAN_PACKAGE_DEPENDS/);
 assert.doesNotMatch(cmakeConfiguration, /johnheikens\/DynLex/i);
 assert.match(linuxInstaller, /linux_compile_dependencies_ready/);
 assert.match(linuxInstaller, /cc -x c - -lglfw -lfreetype -lvulkan/);

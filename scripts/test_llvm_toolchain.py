@@ -495,7 +495,9 @@ printf '%s\n%s\n' "$DYNLEX_LLVM_BOOTSTRAP_CC" "$DYNLEX_LLVM_BOOTSTRAP_CXX"
         self.assertIn("include/llvm/Support/VCSRevision.h", cmake)
         self.assertIn("${DYNLEX_LLVM_REPOSITORY}", cmake)
         self.assertIn("${DYNLEX_LLVM_REQUIRED_PROFILE}", cmake)
-        self.assertIn("CPACK_DEBIAN_PACKAGE_DEPENDS", cmake)
+        self.assertIn("include(cmake/Packaging.cmake)", cmake)
+        packaging = (PROJECT_DIR / "cmake/Packaging.cmake").read_text(encoding="utf-8")
+        self.assertIn("CPACK_DEBIAN_PACKAGE_DEPENDS", packaging)
         for package in (
             "binutils",
             "build-essential",
@@ -505,7 +507,7 @@ printf '%s\n%s\n' "$DYNLEX_LLVM_BOOTSTRAP_CC" "$DYNLEX_LLVM_BOOTSTRAP_CXX"
             "libglfw3-dev",
             "libvulkan-dev",
         ):
-            self.assertIn(package, cmake)
+            self.assertIn(package, packaging)
         self.assertNotIn("libgl-dev", cmake)
         self.assertNotIn("zlib1.dll", cmake)
 

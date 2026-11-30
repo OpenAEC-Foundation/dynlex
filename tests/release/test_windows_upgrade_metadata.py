@@ -25,11 +25,11 @@ class WindowsUpgradeMetadataTests(unittest.TestCase):
         )
 
     def test_cpack_uses_upgrade_code_metadata(self) -> None:
-        configuration = (PROJECT_DIRECTORY / "CMakeLists.txt").read_text(
+        configuration = (PROJECT_DIRECTORY / "cmake/Packaging.cmake").read_text(
             encoding="utf-8",
         )
         self.assertIn(
-            'include("${CMAKE_SOURCE_DIR}/cmake/WindowsInstallerUpgradeCodes.cmake")',
+            'include("${DYNLEX_PACKAGING_ROOT}/cmake/WindowsInstallerUpgradeCodes.cmake")',
             configuration,
         )
         self.assertIn(
