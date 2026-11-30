@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def verify_edits(compiler, prefix, edits, options=()):
+    started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
         folder = Path(temporary)
         source = folder / 'main.dl'
@@ -23,12 +25,13 @@ def verify_edits(compiler, prefix, edits, options=()):
                 result = subprocess.run([str(output)], text=True, capture_output=True, timeout=5)
                 if result.returncode or result.stdout != expected or result.stderr:
                     raise AssertionError((index, arguments, expected, result.returncode, result.stdout, result.stderr))
+    print(f'{prefix}: {len(edits)} cached/cold edits passed in {time.monotonic() - started:.2f}s', flush=True)
 
 
 def verify_cases(compiler, cases):
     # A sequence owns its project/cache and keeps edits ordered. Different
     # projects can overlap compiler and linker startup without sharing outputs.
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with ThreadPoolExecutor(max_workers=len(cases)) as workers:
         futures = [workers.submit(verify_edits, compiler, *case) for case in cases]
         for future in futures:
             future.result()
