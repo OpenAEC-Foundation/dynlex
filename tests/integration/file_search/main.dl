@@ -55,7 +55,9 @@ loop index from 0 to result's matches' length:
     if match's path = boundary and match's offset = 1048571:
         increment checked
 print line checked = 2
+set retained to the item at 0 in (result's matches)
 free result
+print lines ((retained's path = plain) or (retained's path = boundary)) and ((retained's offset = 7) or (retained's offset = 1048571))
 
 search for "not present" in files under root and set none to it
 print lines (none succeeded), (none's matches' length = 0) and (none's files = 4)
@@ -66,8 +68,8 @@ free all
 search for "x" in files under (root + "/missing") and set failure to it
 print lines (failure failed), (failure's errors' length = 1) and (failure's files = 0)
 set error to the item at 0 in (failure's errors)
-print lines (error's path = root + "/missing") and (error's error message is not empty)
 free failure
+print lines (error's path = root + "/missing") and (error's error message is not empty)
 search for "x" in files under plain and set wrong to it
 print lines (wrong failed) and (wrong's errors' length = 1)
 free wrong

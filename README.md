@@ -232,7 +232,7 @@ Or execute DynLex source directly. Command-line source automatically imports
 libraries such as file operations:
 
 ```bash
-./build/dynlex print 3
+./build/dynlex print line 3
 ./build/dynlex 'move "a.txt" to "b.txt"'
 ./build/dynlex 'find files containing "L_NAME@_main(i" under "/home/jan"'
 ```

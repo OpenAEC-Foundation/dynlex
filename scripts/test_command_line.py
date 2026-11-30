@@ -134,9 +134,9 @@ print line 4 doubled
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
-            self.assertEqual(set(result.stdout.splitlines()), {
+            self.assertEqual(sorted(result.stdout.splitlines()), sorted([
                 "./plain.txt", "./nested/binary.bin", "./.boundary.bin",
-            })
+            ]))
 
     def test_file_search_returns_no_match_status(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-command-search-empty-") as directory:
@@ -152,6 +152,25 @@ print line 4 doubled
             self.assertEqual(result.stdout, "")
             self.assertIn("missing", result.stderr)
 
+    def test_empty_search_matches_empty_and_hidden_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-blank-") as directory:
+            root = Path(directory)
+            (root / "empty.txt").write_bytes(b"")
+            (root / ".hidden").write_bytes(b"contents")
+            result = self.run_dynlex('find files containing "" under "."', cwd=root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(sorted(result.stdout.splitlines()), ["./.hidden", "./empty.txt"])
+
+    def test_file_search_requires_a_directory_root(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-file-root-") as directory:
+            root = Path(directory)
+            (root / "plain.txt").write_text("needle", encoding="utf-8")
+            result = self.run_dynlex('find files containing "needle" under "plain.txt"', cwd=root)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("plain.txt", result.stderr)
+
     @unittest.skipIf(os.name == "nt", "POSIX symlink, FIFO and permission semantics")
     def test_file_search_skips_symlinks_and_special_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-command-search-links-") as directory:
@@ -164,8 +183,8 @@ print line 4 doubled
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "./plain\n")
 
-    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
-                     "Requires POSIX permissions without administrator privileges")
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0,
+                         "Requires POSIX permissions without administrator privileges")
     def test_file_search_preserves_matches_when_entries_are_unreadable(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dynlex-command-search-permissions-") as directory:
             root = Path(directory)

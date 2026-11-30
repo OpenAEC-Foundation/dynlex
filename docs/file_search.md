@@ -7,8 +7,8 @@ Terminal source automatically imports the search command:
 ```
 
 The command prints each matching file path once. It searches regular files in
-the directory tree, including hidden files and binary data, and skips symbolic
-links and special entries such as FIFOs. Matching is case-sensitive and literal;
+the directory tree, including hidden files and binary data, and skips discovered
+symbolic links and special entries such as FIFOs. Matching is case-sensitive and literal;
 punctuation has no regular-expression meaning. An empty literal matches every
 regular file, including empty files.
 
