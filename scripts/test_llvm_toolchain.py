@@ -508,8 +508,8 @@ printf '%s\n%s\n' "$DYNLEX_LLVM_BOOTSTRAP_CC" "$DYNLEX_LLVM_BOOTSTRAP_CXX"
             "libvulkan-dev",
         ):
             self.assertIn(package, packaging)
-        self.assertNotIn("libgl-dev", cmake)
-        self.assertNotIn("zlib1.dll", cmake)
+        self.assertNotIn("libgl-dev", cmake + packaging)
+        self.assertNotIn("zlib1.dll", cmake + packaging)
 
     def test_launchpad_package_bundles_and_builds_the_pinned_source(self) -> None:
         control = (PROJECT_DIR / "packaging/launchpad/debian/control").read_text(encoding="utf-8")

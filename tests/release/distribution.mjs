@@ -239,7 +239,7 @@ assert.match(
 );
 assert.match(textureLibrary, /to get a graphics texture loaded from PPM file at path for \{pointer:window\}/);
 assert.match(packagingConfiguration, /CPACK_DEBIAN_PACKAGE_DEPENDS/);
-assert.doesNotMatch(cmakeConfiguration, /johnheikens\/DynLex/i);
+assert.doesNotMatch(cmakeConfiguration + packagingConfiguration, /johnheikens\/DynLex/i);
 assert.match(linuxInstaller, /linux_compile_dependencies_ready/);
 assert.match(linuxInstaller, /cc -x c - -lglfw -lfreetype -lvulkan/);
 assert.doesNotMatch(linuxInstaller, /(?:^|[-_])l?GL(?:\s|$)|OpenGL/i);
