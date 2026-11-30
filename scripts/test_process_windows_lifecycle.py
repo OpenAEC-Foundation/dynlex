@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from native_abi import native_compiler
+from native_abi import configure_native_compiler
 
 
 def main():
@@ -20,7 +20,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dynlex-process-lifecycle-") as temporary:
         executable = Path(temporary) / "lifecycle.exe"
         subprocess.run([
-            native_compiler(compiler, "C"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+            configure_native_compiler(compiler, "C"), "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-I", str(runtime),
             str(project / "tests/runtime/process_windows_lifecycle.c"),
             *(str(runtime / name) for name in (

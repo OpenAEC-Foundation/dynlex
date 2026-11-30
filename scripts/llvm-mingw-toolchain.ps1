@@ -40,7 +40,7 @@ function Read-LlvmMingwMetadata {
     if ($metadata.release -notmatch '^[0-9]{8}$' -or $metadata.llvm -notmatch '^[0-9]+$') {
         throw "LLVM MinGW release and LLVM version fields are invalid."
     }
-    if ($metadata.crt -ne "ucrt" -or $metadata.schema -ne "3") {
+    if ($metadata.crt -ne "ucrt" -or $metadata.schema -ne "4") {
         throw "LLVM MinGW CRT or metadata schema is unsupported."
     }
     foreach ($checksumField in "x64_sha256", "arm64_sha256") {
@@ -101,6 +101,7 @@ function Assert-LlvmMingwLayout {
     $requiredPaths = @(
         "LICENSE.TXT",
         "bin\cc.exe",
+        "bin\c++.exe",
         "bin\clang-$LlvmVersion.exe",
         "bin\mingw32-common.cfg",
         "bin\$TargetArchitecture-w64-windows-gnu.cfg",
@@ -110,6 +111,7 @@ function Assert-LlvmMingwLayout {
         "bin\libclang-cpp.dll",
         "bin\libc++.dll",
         "bin\libunwind.dll",
+        "bin\libwinpthread-1.dll",
         "lib\clang\$LlvmVersion\include\stdbool.h",
         "lib\clang\$LlvmVersion\include\stddef.h",
         "lib\clang\$LlvmVersion\include\$architectureIntrinsicHeader",
@@ -154,6 +156,7 @@ function Install-LlvmMingwToolchain {
     $previousMarkerContents = @(
         (@("schema=1") + $markerFields) -join "`n"
         (@("schema=2") + $markerFields) -join "`n"
+        (@("schema=3") + $markerFields) -join "`n"
     )
 
     if (Test-Path $toolchainRoot) {
@@ -208,6 +211,7 @@ function Install-LlvmMingwToolchain {
             New-Item -ItemType Directory -Path (Join-Path $slimTarget "share\mingw32") | Out-Null
             foreach ($fileName in @(
                 "cc.exe",
+                "c++.exe",
                 "clang-$($metadata.llvm).exe",
                 "mingw32-common.cfg",
                 "$($hostConfiguration.TargetArchitecture)-w64-windows-gnu.cfg",
@@ -216,7 +220,8 @@ function Install-LlvmMingwToolchain {
                 "libLLVM-$($metadata.llvm).dll",
                 "libclang-cpp.dll",
                 "libc++.dll",
-                "libunwind.dll"
+                "libunwind.dll",
+                "libwinpthread-1.dll"
             )) {
                 Copy-Item (Join-Path $extractedRoot "bin\$fileName") $slimBin
             }

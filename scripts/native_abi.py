@@ -13,7 +13,8 @@ C_SYMBOL_MACROS = """\
 """
 
 
-def native_compiler(compiler: Path, language: str) -> str:
+def configure_native_compiler(compiler: Path, language: str) -> str:
+    """Select the native ABI driver and its DLLs for this test process's children."""
     variable = {"C": "CC", "CXX": "CXX"}[language]
     explicit = os.environ.get(variable)
     if explicit:
@@ -31,6 +32,13 @@ def native_compiler(compiler: Path, language: str) -> str:
         if "DYNLEX_WINDOWS_TOOLCHAIN_ROOT" in values:
             target = Path(values["DYNLEX_WINDOWS_TOOLCHAIN_ROOT"]) / "bin"
             candidate = str(target / ("cc.exe" if language == "C" else "c++.exe"))
+            for name in ("libc++.dll", "libunwind.dll", "libwinpthread-1.dll"):
+                if not (target / name).is_file():
+                    raise RuntimeError(f"Configured native toolchain is missing {target / name}")
+            # The runner can also contain an x64 GCC installation. Its pthread
+            # DLL must never be loaded by an ARM64 ABI caller.
+            paths = [entry for entry in os.get_exec_path() if entry != str(target)]
+            os.environ["PATH"] = os.pathsep.join([str(target), *paths])
         else:
             candidate = values.get(f"CMAKE_{language}_COMPILER")
         if candidate:

@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from native_abi import C_SYMBOL_MACROS, abi_symbols, one_symbol, native_compiler
+from native_abi import C_SYMBOL_MACROS, abi_symbols, one_symbol, configure_native_compiler
 
 
 def fail(message: str) -> None:
@@ -29,7 +29,7 @@ def main() -> int:
     compiler = Path(sys.argv[1]).resolve()
     if not compiler.is_file():
         fail(f"compiler not found: {compiler}")
-    cxx = native_compiler(compiler, "CXX")
+    cxx = configure_native_compiler(compiler, "CXX")
 
     with tempfile.TemporaryDirectory(prefix="dynlex-mt64-native-") as temporary:
         output = Path(temporary)

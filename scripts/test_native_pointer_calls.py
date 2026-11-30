@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from native_abi import C_SYMBOL_MACROS, exposed_symbol, native_compiler
+from native_abi import C_SYMBOL_MACROS, exposed_symbol, configure_native_compiler
 
 
 LIBRARY_SOURCE = """\
@@ -113,7 +113,7 @@ def main() -> int:
         return 2
 
     repo_root = Path(__file__).resolve().parent.parent
-    c_compiler = native_compiler(compiler, "C")
+    c_compiler = configure_native_compiler(compiler, "C")
     try:
         with tempfile.TemporaryDirectory(prefix="dynlex-native-pointer-calls-") as temporary_directory:
             temporary = Path(temporary_directory)
