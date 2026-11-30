@@ -48,7 +48,7 @@ from test_incremental_effect_cascade import check_bounded_effect_cascade
 from test_incremental_inferred_dependencies import check_callable_trial_dependencies, check_inferred_section_dependencies
 from test_incremental_data_initializers import check_global_data_initializers
 from test_incremental_grouping_state import check_grouping_state
-from test_incremental_global_producers import check_managed_global_storage
+from test_incremental_required import check_required_builds
 
 project = Path(sys.argv[1]).resolve()
 mode = sys.argv[2:]
@@ -96,14 +96,7 @@ with tempfile.TemporaryDirectory(prefix="dynlex-incremental-test-") as temporary
         return stats, diagnostics, runtime.stdout.replace(b"\r\n", b"\n") if runtime else None
 
     if mode == ["--required"]:
-        check_native_cache_lifecycle(main, source, cache, output, build)
-        check_managed_global_storage(root, build)
-        default_output = main.with_suffix(".exe" if os.name == "nt" else "")
-        default_build = subprocess.run(
-            [str(compiler), str(main), "-O0", "--no-incremental"],
-            cwd=root, capture_output=True, text=True, timeout=120,
-        )
-        assert default_build.returncode == 0 and default_output.is_file(), default_build
+        check_required_builds(root, compiler, main, source, cache, output, build)
         print("Incremental cold, warm, eviction, edit and managed-global checks passed")
         raise SystemExit(0)
 
