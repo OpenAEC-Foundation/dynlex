@@ -15,7 +15,7 @@ class ProcessRunnerContracts(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='dynlex-process-runner-')
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
 
     def metadata(self, name, value):
         path = self.root / name
