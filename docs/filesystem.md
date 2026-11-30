@@ -56,4 +56,8 @@ timestamp's word-sized `seconds` and integer `nanoseconds` properties.
 
 Reads and writes preserve embedded zero bytes. Paths may be string values or C string literals. The module's runtime helpers and operation implementations are `local`; the action patterns, action types and properties, and path queries are public.
 
+For streaming literal searches of files and directory trees, import
+`lib/file_search.dl`. See [file content search](file_search.md) for the library
+results and terminal command.
+
 Native programs operate on the host filesystem. The browser runner provides an in-memory filesystem with files, directories, and modification times that persist between program runs for the lifetime of the compiler worker. Browser paths do not access the host filesystem and are discarded when that worker is replaced, such as when the page is reloaded.

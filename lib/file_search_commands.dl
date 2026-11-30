@@ -1,0 +1,24 @@
+# Terminal command for literal content searches.
+
+import lib/file_search.dl
+import lib/host.dl
+
+to find files containing fragment under path:
+    search for fragment in files under path and set result to it
+    loop index from 0 to result's matches' length:
+        set match to the item at index in (result's matches)
+        print line match's path
+    loop index from 0 to result's errors' length:
+        set error to the item at index in (result's errors)
+        write formatted "{error's path}: {error's error message}\n" to standard error and set writing to it
+        if writing failed:
+            free result
+            exit the program with status 2
+    set status to 0
+    if result's matches' length = 0:
+        set status to 1
+    if result failed:
+        set status to 2
+    free result
+    if status != 0:
+        exit the program with status status

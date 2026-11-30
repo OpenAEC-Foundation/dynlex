@@ -1,0 +1,74 @@
+import lib/file_search.dl
+import lib/text.dl
+
+create a temporary directory and set temporary to it
+set root to temporary's directory path
+set nested to root + "/nested"
+create a directory at nested
+set plain to root + "/plain.txt"
+set binary to nested + "/binary.bin"
+set empty to root + "/empty.txt"
+set boundary to root + "/.boundary.bin"
+write "prefix literal@_( suffix literal@_(" to the file at plain
+write "" to the file at empty
+set payload to a new string buffer containing 5 bytes
+store 97 as a byte into the data of payload at 0
+store 0 as a byte into the data of payload at 1
+store 98 as a byte into the data of payload at 2
+store 0 as a byte into the data of payload at 3
+store 99 as a byte into the data of payload at 4
+write payload to the file at binary
+write ("x" repeated 1048571 times) to the file at boundary
+append "literal@_(" to the file at boundary
+
+search the file at plain for "literal@_(" and set found to it
+print lines (found succeeded), (found was found), (found's offset = 7) and (found's bytes > 0)
+print lines ((the size of (the type of (found's offset))) = 8) and ((the size of (the type of (found's bytes))) = 8)
+search the file at plain for "missing" and set absent to it
+print lines (absent succeeded), (absent was absent) and (absent's offset = -1)
+search the file at boundary for "literal@_(" and set split to it
+print lines (split succeeded), (split was found) and (split's offset = 1048571)
+set literal to the substring of payload from 1 spanning 3 bytes
+search the file at binary for literal and set zeros to it
+print lines (zeros succeeded), (zeros was found) and (zeros's offset = 1)
+search the file at empty for "" and set blank to it
+print lines (blank succeeded), (blank was found), (blank's offset = 0) and (blank's bytes = 0)
+search the file at empty for "x" and set vacant to it
+print lines (vacant succeeded), (vacant was absent) and (vacant's bytes = 0)
+search the file at (root + "/missing") for "x" and set missing to it
+print lines (missing failed), (missing was absent) and (missing's error message is not empty)
+search the file at nested for "x" and set directory to it
+print lines (directory failed) and (directory's error message is not empty)
+
+write "aaaaaaab" to the file at plain
+search the file at plain for "aaaab" and set prefix to it
+print lines (prefix succeeded), (prefix was found) and (prefix's offset = 3)
+write "prefix literal@_( suffix literal@_(" to the file at plain
+
+search for "literal@_(" in files under root and set result to it
+print lines (result succeeded), (result's files = 4), (result's matches' length = 2) and (result's errors' length = 0)
+set checked to 0
+loop index from 0 to result's matches' length:
+    set match to the item at index in (result's matches)
+    if match's path = plain and match's offset = 7:
+        increment checked
+    if match's path = boundary and match's offset = 1048571:
+        increment checked
+print line checked = 2
+free result
+
+search for "not present" in files under root and set none to it
+print lines (none succeeded), (none's matches' length = 0) and (none's files = 4)
+free none
+search for "" in files under root and set all to it
+print lines (all succeeded), (all's matches' length = 4) and (all's bytes = 0)
+free all
+search for "x" in files under (root + "/missing") and set failure to it
+print lines (failure failed), (failure's errors' length = 1) and (failure's files = 0)
+set error to the item at 0 in (failure's errors)
+print lines (error's path = root + "/missing") and (error's error message is not empty)
+free failure
+search for "x" in files under plain and set wrong to it
+print lines (wrong failed) and (wrong's errors' length = 1)
+free wrong
+remove the filesystem tree at root and print line it succeeded

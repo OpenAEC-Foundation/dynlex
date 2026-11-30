@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,73 @@ print line 4 doubled
 
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing.txt", result.stderr)
+
+    def test_command_prelude_searches_file_contents(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-") as directory:
+            root = Path(directory)
+            (root / "nested").mkdir()
+            literal = b"literal@_("
+            (root / "plain.txt").write_bytes(b"before " + literal + literal)
+            (root / "nested" / "binary.bin").write_bytes(b"\0" + literal + b"\0")
+            (root / ".boundary.bin").write_bytes(b"x" * (1048576 - 5) + literal)
+            (root / "absent.txt").write_bytes(b"literal@_?")
+            (root / "empty.txt").write_bytes(b"")
+
+            result = self.run_dynlex('find files containing "literal@_(" under "."', cwd=root)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(set(result.stdout.splitlines()), {
+                "./plain.txt", "./nested/binary.bin", "./.boundary.bin",
+            })
+
+    def test_file_search_returns_no_match_status(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-empty-") as directory:
+            result = self.run_dynlex('find files containing "missing" under "."', cwd=Path(directory))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(result.stderr, "")
+
+    def test_file_search_reports_missing_root_on_standard_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-missing-") as directory:
+            result = self.run_dynlex('find files containing "x" under "missing"', cwd=Path(directory))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("missing", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink, FIFO and permission semantics")
+    def test_file_search_skips_symlinks_and_special_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-links-") as directory:
+            root = Path(directory)
+            (root / "plain").write_text("needle", encoding="utf-8")
+            (root / "cycle").symlink_to(root, target_is_directory=True)
+            (root / "link").symlink_to(root / "plain")
+            os.mkfifo(root / "fifo")
+            result = self.run_dynlex('find files containing "needle" under "."', cwd=root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "./plain\n")
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+                     "Requires POSIX permissions without administrator privileges")
+    def test_file_search_preserves_matches_when_entries_are_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dynlex-command-search-permissions-") as directory:
+            root = Path(directory)
+            blocked = root / "blocked"
+            blocked.mkdir()
+            denied = root / "denied"
+            denied.write_text("needle", encoding="utf-8")
+            (root / "plain").write_text("needle", encoding="utf-8")
+            blocked.chmod(0)
+            denied.chmod(0)
+            try:
+                result = self.run_dynlex('find files containing "needle" under "."', cwd=root)
+            finally:
+                blocked.chmod(0o700)
+                denied.chmod(0o600)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "./plain\n")
+            self.assertIn("./blocked", result.stderr)
+            self.assertIn("./denied", result.stderr)
 
     def test_diagnostics_point_to_command_line_source(self) -> None:
         result = self.run_dynlex("this pattern cannot resolve")

@@ -695,6 +695,10 @@ Lifecycle inference follows runtime expressions from main, exposed functions and
 operands do not make their class lifecycle bodies reachable. Runtime owning values, nested owning fields and explicit
 destruction do; lifecycle bodies can in turn require more runtime types. Retain/release declaration pairing is validated
 independently of runtime use. Intrinsic type-only operand classification is shared with memory diagnostics.
+Custom lifecycle hooks supplement managed-field ownership. Retain first retains owning
+fields in declaration order, then runs the custom retain hook. Release runs the custom
+release hook first, then releases owning fields in reverse declaration order. Lifecycle
+reachability includes owning fields even when the containing class defines custom hooks.
 Resolved data-field values and symbolic callable constants participate in this graph:
 their generated arrays and callbacks can own managed values even when the containing
 description is only emitted as static data.

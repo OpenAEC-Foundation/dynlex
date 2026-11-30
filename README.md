@@ -213,10 +213,16 @@ libraries such as file operations:
 ```bash
 ./build/dynlex print 3
 ./build/dynlex 'move "a.txt" to "b.txt"'
+./build/dynlex 'find files containing "L_NAME@_main(i" under "/home/jan"'
 ```
 
-The outer single quotes in the second example preserve DynLex's string quotes
+The outer single quotes in the file-operation examples preserve DynLex's string quotes
 when the source passes through the shell.
+
+The file search includes hidden files and binary contents, skips symbolic links
+and special files, and reports inaccessible paths on standard error. See
+[file content search](docs/file_search.md) for reusable search actions, byte
+offsets, result ownership, and command exit statuses.
 
 ## Release
 

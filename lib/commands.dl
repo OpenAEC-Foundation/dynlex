@@ -1,3 +1,4 @@
 # DynLex Command Prelude
 
 import lib/files.dl
+import lib/file_search_commands.dl

@@ -1,0 +1,179 @@
+# Literal searches of streamed files and directory trees.
+
+import lib/filesystem.dl
+import lib/list.dl
+
+class:
+    patterns:
+        [a|] file content search result
+    members:
+        success as a boolean
+        presence as a boolean
+        offset as a 64 bit integer
+        bytes as a 64 bit integer
+        error message as a string
+
+class:
+    patterns:
+        [a|] file search match
+    members:
+        path as a string
+        offset as a 64 bit integer
+
+class:
+    patterns:
+        [a|] file search error
+    members:
+        path as a string
+        error message as a string
+
+class:
+    patterns:
+        [a|] file search result
+    members:
+        matches
+        errors
+        files as a 64 bit integer
+        bytes as a 64 bit integer
+
+{file content search result:result} succeeded means: result's success
+{file content search result:result} failed means: not result's success
+{file content search result:result} was found means: result's presence
+{file content search result:result} was absent means: not result's presence
+{a pointer to a file search result:result} succeeded means: result's errors' length = 0
+{a pointer to a file search result:result} failed means: result's errors' length != 0
+
+local class:
+    patterns:
+        [a|] file search literal
+    members:
+        text as a string
+        prefixes as a pointer to an integer
+
+# KMP prefix lengths are shared by all files in a directory search. The matcher
+# carries its prefix length between chunks, without concatenating or rescanning.
+local function the file search literal for {string:text}:
+    execute:
+        set prefixes to 0 as a pointer to an integer
+        if text's length > 0:
+            set prefixes to the checked allocation from (0 as a pointer) resized to text's length items of an integer
+            store 0 into prefixes at 0
+            set matched to 0
+            set index to 1
+            loop while index < text's length:
+                set character to the character at index in text
+                loop while matched > 0 and character != the character at matched in text:
+                    set matched to the item at (matched - 1) in prefixes
+                if character = the character at matched in text:
+                    increment matched
+                store matched into prefixes at index
+                increment index
+        return @intrinsic("construct", a file search literal, text, prefixes)
+
+local function [a failed file content search after] {64 bit integer:count} [bytes reporting] {string:message}:
+    replacement:
+        @intrinsic("construct", a file content search result, false, false, (-1) as a 64 bit integer, count, message)
+
+local function [a completed file content search at offset] {64 bit integer:offset} [after] {64 bit integer:count} [bytes]:
+    replacement:
+        @intrinsic("construct", a file content search result, true, offset >= 0, offset, count, the string form of "")
+
+local function the file content search at {string:path} using {file search literal:literal}:
+    execute:
+        set total to 0 as a 64 bit integer
+        open the file at path for streaming reads and set stream to it
+        if stream failed:
+            return a failed file content search after total bytes reporting stream's error message
+        set matched to 0
+        if literal's text's length = 0:
+            return a completed file content search at offset total after total bytes
+        loop while true:
+            read up to 1048576 bytes from stream and set chunk to it
+            if chunk failed:
+                return a failed file content search after total bytes reporting chunk's error message
+            set index to 0
+            loop while index < chunk's data's length:
+                set character to the character at index in chunk's data
+                loop while matched > 0 and character != the character at matched in literal's text:
+                    set matched to the item at (matched - 1) in literal's prefixes
+                if character = the character at matched in literal's text:
+                    increment matched
+                if matched = literal's text's length:
+                    set offset to (total + ((index + 1) as a 64 bit integer)) - (matched as a 64 bit integer)
+                    return a completed file content search at offset offset after (total + chunk's count) bytes
+                increment index
+            add chunk's count to total
+            if chunk reached the end of file:
+                return a completed file content search at offset ((-1) as a 64 bit integer) after total bytes
+
+local function [the result of searching the file at] path [for] fragment:
+    execute:
+        set text to the string form of path
+        set entry to the file system entry at text
+        if entry lookup failed:
+            return a failed file content search after (0 as a 64 bit integer) bytes reporting entry's error message
+        if entry was absent:
+            return a failed file content search after (0 as a 64 bit integer) bytes reporting the string form of "File was not found"
+        if entry is not a regular file:
+            return a failed file content search after (0 as a 64 bit integer) bytes reporting the string form of "File content search requires a regular file"
+        set literal to the file search literal for the string form of fragment
+        set result to the file content search at text using literal
+        deallocate literal's prefixes
+        return result
+
+local function record file search failure at {string:path} reporting {string:message} in {a pointer to a file search result:result}:
+    execute:
+        append @intrinsic("construct", a file search error, path, message) to result's errors
+
+local function [search directory] {string:path} [using] {file search literal:literal} [into] {a pointer to a file search result:result} [queuing] {a pointer to a list:pending}:
+    execute:
+        open the directory at path and set listing to it
+        if listing failed:
+            record file search failure at path reporting listing's error message in result
+            return nothing
+        loop while true:
+            read the next directory entry from listing and set entry to it
+            if entry lookup failed:
+                record file search failure at path reporting entry's error message in result
+                return nothing
+            if entry was absent:
+                return nothing
+            set child to path + "/" + entry's name
+            if entry is a directory:
+                append child to pending
+            if entry is a regular file:
+                increment result's files
+                set found to the file content search at child using literal
+                add found's bytes to result's bytes
+                if found failed:
+                    record file search failure at child reporting found's error message in result
+                if found was found:
+                    append @intrinsic("construct", a file search match, child, found's offset) to result's matches
+
+local function [the result of searching for] fragment [in files under] path:
+    execute:
+        set literal to the file search literal for the string form of fragment
+        set matches to an empty list of file search match
+        set errors to an empty list of file search error
+        set initial to @intrinsic("construct", a file search result, matches, errors, 0 as a 64 bit integer, 0 as a 64 bit integer)
+        set result to storage for one slot initialized with initial
+        set pending to a list containing the string form of path
+        loop while pending's length > 0:
+            remove the last item from pending and set directory to it
+            search directory directory using literal into result queuing pending
+        free pending
+        deallocate literal's prefixes
+        return result
+
+flex function search the file at path for fragment:
+    replacement:
+        set the subject to the result of searching the file at path for fragment
+
+flex function search for fragment in files under path:
+    replacement:
+        set the subject to the result of searching for fragment in files under path
+
+to free {a pointer to a file search result:result}:
+    free result's matches
+    free result's errors
+    deallocate result

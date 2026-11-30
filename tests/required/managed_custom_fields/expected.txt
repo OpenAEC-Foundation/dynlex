@@ -1,0 +1,6 @@
+retain child
+retain child
+retain parent
+release child
+release parent
+release child

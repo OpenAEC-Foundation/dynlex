@@ -1,0 +1,12 @@
+import lib/file_search.dl
+import lib/text.dl
+
+create a temporary directory and set temporary to it
+set path to temporary's directory path + "/payload.bin"
+set literal to ("a" repeated 1048577 times) + "b"
+write (("a" repeated 3 times) + literal) to the file at path
+search the file at path for literal and set result to it
+print lines (result succeeded), (result was found) and (result's offset = 3)
+search the file at path for (literal + "c") and set absent to it
+print lines (absent succeeded), (absent was absent) and (absent's bytes = 1048581)
+remove the filesystem tree at temporary's directory path and print line it succeeded

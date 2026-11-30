@@ -14,10 +14,8 @@ class RuntimeLifecycleUses {
 		if (type.kind != DataType::Kind::Class)
 			return;
 		ClassDefinition &definition = *type.classDefinition;
-		if (definition.retainSection) {
+		if (definition.retainSection)
 			customTypes.push_back(type);
-			return;
-		}
 		for (const DataType &field : definition.instantiations[type.classInstIndex].fieldTypes)
 			collectType(field);
 	}
