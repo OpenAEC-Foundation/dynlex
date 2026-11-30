@@ -21,7 +21,8 @@ def check_fixture_partitions(source, shell):
     fixture_runner = source[start:end]
     with tempfile.TemporaryDirectory(prefix='dynlex-fixture-partitions-') as temporary:
         root = Path(temporary)
-        names = ('alpha', 'beta', 'delta', 'epsilon', 'gamma', 'iota', 'kappa', 'theta', 'zeta')
+        names = ('alpha', 'beta', 'delta', 'epsilon', 'gamma', 'iota', 'kappa', 'theta', 'zeta',
+                 'eta', 'lambda', 'mu', 'nu', 'omicron', 'rho', 'sigma', 'xi')
         for name in names:
             fixture = root / name
             fixture.mkdir()
@@ -72,7 +73,7 @@ for worker in "${fixture_workers[@]}"; do wait "$worker" || exit; done
         rows = [line.split('|') for line in (root / 'compiled').read_text().splitlines()]
         assert sorted(Path(row[0]).parent.name for row in rows) == \
             sorted(names), 'fixtures were skipped or compiled twice'
-        assert len({Path(row[1]).parent for row in rows}) == 8, 'eight fixture workers must own distinct executable paths'
+        assert len({Path(row[1]).parent for row in rows}) == 16, 'sixteen fixture workers must own distinct executable paths'
 
 
 def main():

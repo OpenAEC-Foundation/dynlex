@@ -771,8 +771,8 @@ fi
 # Integration checks keep their existing single-group memory budget.
 if [[ "$suite" == required ]]; then
     fixture_workers=()
-    for partition in 0 1 2 3 4 5 6 7; do
-        start_test_group "fixture_$partition" run_fixture_tests "$partition" 8
+    for partition in {0..15}; do
+        start_test_group "fixture_$partition" run_fixture_tests "$partition" 16
         fixture_workers+=("$test_group_worker")
     done
 elif [[ "$suite" == integration ]]; then
