@@ -86,9 +86,11 @@ static Json randomValue(std::mt19937_64 &random, unsigned depth) {
 }
 
 void testIncrementalGraphCodec();
+void testInferenceSummaryWalk();
 
 int main() {
 	testIncrementalGraphCodec();
+	testInferenceSummaryWalk();
 	Json fixtures = Json::array(
 		{nullptr,
 		 true,

@@ -2478,6 +2478,10 @@ and facts share that reference without copying the class tables or repeating a d
 artifact lookup. `inference_class_record_requests` counts artifact lookups, and
 `inference_class_record_ms` measures their lookup, encoding and storage work; those
 timings can overlap body capture and are not an additional stage cost.
+Class-dependency collection and layout restoration share the summary codec's type
+traversal. Their read-only mode visits the same type references without creating
+replacement JSON records or copying unrelated inference facts. Encoding and decoding
+retain the same representation and reference order.
 Typed expression snapshots use positional records and store their field names once
 per body for inspection tools. Source and pattern references are memoized within
 each body. Completed record arrays move into the snapshot without copying the

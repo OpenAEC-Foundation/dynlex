@@ -27,6 +27,7 @@
 #include "incrementalUnitSelection.h"
 #include "inferenceFailure.h"
 #include "inferenceProductHooks.h"
+#include "inferenceSummaryTypes.h"
 #include "lsp/fileSystem.h"
 #include "lsp/sourceFile.h"
 #include "numberScopeRules.h"
@@ -103,6 +104,8 @@
 #include <variant>
 namespace {
 using Json = nlohmann::json;
+using dynlex::incremental::forEachInferenceSummaryType;
+using dynlex::incremental::remapInferenceSummaryTypes;
 namespace fs = std::filesystem;
 constexpr uintmax_t maximumEntryBytes = IncrementalCacheEntry::maximumBytes;
 using Clock = std::chrono::steady_clock;

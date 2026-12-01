@@ -637,6 +637,7 @@ if(NOT EMSCRIPTEN)
     set_target_properties(dynlex_storage_scope_index_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
     add_executable(dynlex_cached_cbor_test tests/cpp/cachedCborTest.cpp tests/cpp/incrementalGraphCodecTest.cpp
+        tests/cpp/inferenceSummaryWalkTest.cpp
         src/cpp/compiler/cachedCbor.cpp src/cpp/compiler/incrementalGraphCodec.cpp)
     target_include_directories(dynlex_cached_cbor_test PRIVATE src/cpp)
     target_link_libraries(dynlex_cached_cbor_test PRIVATE nlohmann_json::nlohmann_json)

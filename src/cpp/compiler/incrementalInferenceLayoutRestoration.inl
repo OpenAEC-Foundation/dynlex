@@ -119,9 +119,8 @@ bool types(const Json &summary, const Json &reference) {
 			break;
 		}
 	};
-	(void)remapInferenceSummaryTypes(summary, [&](const Json &type) {
+	forEachInferenceSummaryType(summary, [&](const Json &type) {
 		visit(type);
-		return nullptr;
 	});
 	return missing.empty() || classes(reference.at("classes"), missing);
 }
