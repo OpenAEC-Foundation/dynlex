@@ -142,8 +142,11 @@ struct IncrementalOptimization {
 			return false;
 		};
 		std::vector<std::unique_ptr<llvm::MemoryBuffer>> buffers;
+		// Independent units can overlap without scaling memory to every host core.
+		auto threads = llvm::heavyweight_hardware_concurrency(2);
+		threads.Limit = true;
 		llvm::lto::LTO optimizer(
-			std::move(configuration), llvm::lto::createInProcessThinBackend(llvm::heavyweight_hardware_concurrency(1))
+			std::move(configuration), llvm::lto::createInProcessThinBackend(threads)
 		);
 		for (const OptimizationInput &unit : inputs) {
 			buffers.push_back(llvm::MemoryBuffer::getMemBufferCopy(unit.bitcode, unit.name));

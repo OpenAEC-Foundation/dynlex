@@ -1899,7 +1899,8 @@ pipeline before summary construction, so import decisions use simplified body si
 The combined ThinLTO index supplies
 optimization cache keys that include imported callees, linkage decisions and target
 configuration. A changed callee therefore reoptimizes affected importing units. The
-single-worker backend stores optimized bitcode and a separate summary of each unit's
+backend uses at most two workers, bounded by the available physical cores, and
+stores optimized bitcode and a separate summary of each unit's
 definitions and references. The native emitter follows these summaries from the
 original exported roots. It omits units whose callers were fully inlined, without
 combining their LLVM modules or lowering their bodies. Unit preparation keeps
