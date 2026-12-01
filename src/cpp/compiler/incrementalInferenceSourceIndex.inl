@@ -56,10 +56,6 @@ class InferenceSourceIndex {
 		context.sourceExpressionPublished = {};
 		context.bodyBindingObservers.erase(this);
 	}
-	void recordStorageIndex(size_t count) const {
-		statistics.inferenceStorageIndicesBuilt++;
-		statistics.inferenceStorageOriginsIndexed += count;
-	}
 	const Json &definition(const VariableReference *reference) const {
 		if (!definitionsReady) {
 			auto started = Clock::now();

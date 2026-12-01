@@ -2462,10 +2462,13 @@ of that exact producer instead of assuming they exist in the previous snapshot.
 `inference_instantiations_reused` counts restoration from previous-build facts;
 `inference_products_restored_current_build` counts restoration of freshly computed
 products. The latter does not claim that their original inference was skipped.
-All products frozen by one trial rollback share a class snapshot and storage-origin
-index because those tables remain unchanged until that capture finishes. Separate
-rollback batches have separate snapshots. `inference_storage_indices_built` and
-`inference_storage_origins_indexed` expose index construction and visited origins.
+All products frozen by one trial rollback share a class snapshot because its table
+remains unchanged until that capture finishes. Separate rollback batches have
+separate class snapshots. Native incremental compilation maintains one storage-origin
+index as scopes are created, refined and rolled back. Logical aliases retain the
+first ordered origin. `inference_storage_indices_built` counts this index and
+`inference_storage_origins_indexed` counts its origin updates, without rescanning
+all prior scopes for each rollback batch.
 `inference_class_states_captured` counts class table
 captures within these immutable query snapshots, including the final build snapshot.
 Each captured class retains its artifact reference alongside its raw state. Bodies

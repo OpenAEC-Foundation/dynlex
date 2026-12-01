@@ -9,13 +9,8 @@ class InferenceBodyReader {
 		: context(context), identities(identities), sources(sources), storage(storage),
 		  restoreInstance(std::move(restoreInstance)) {}
 	~InferenceBodyReader() {
-		if (!committed) {
-			auto created = [&](const auto &entry) {
-				return createdScopes.contains(entry.second.get());
-			};
-			std::erase_if(context.invocationStorageScopes, created);
-			std::erase_if(context.instantiationStorageScopes, created);
-		}
+		if (!committed)
+			context.discardStorageScopes(createdScopes);
 	}
 	std::shared_ptr<InstantiatedSectionBody> restore(const Json &record) {
 		this->record = &record;

@@ -632,6 +632,10 @@ if(NOT EMSCRIPTEN)
     dynlex_link_llvm(dynlex_compiler_identity_test object support targetparser)
     set_target_properties(dynlex_compiler_identity_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
+    add_executable(dynlex_storage_scope_index_test EXCLUDE_FROM_ALL tests/cpp/storageScopeOriginIndexTest.cpp)
+    target_include_directories(dynlex_storage_scope_index_test PRIVATE src/cpp)
+    set_target_properties(dynlex_storage_scope_index_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
     add_executable(dynlex_cached_cbor_test tests/cpp/cachedCborTest.cpp tests/cpp/incrementalGraphCodecTest.cpp
         src/cpp/compiler/cachedCbor.cpp src/cpp/compiler/incrementalGraphCodec.cpp)
     target_include_directories(dynlex_cached_cbor_test PRIVATE src/cpp)
@@ -643,6 +647,7 @@ if(NOT EMSCRIPTEN)
         dynlex_incremental_cache_entry_test
         dynlex_cached_cbor_test
         dynlex_compiler_identity_test
+        dynlex_storage_scope_index_test
     )
 
 

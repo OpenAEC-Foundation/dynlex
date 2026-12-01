@@ -338,6 +338,7 @@ bool compileIncrementally(
 ) {
 	try {
 		auto compileStart = Clock::now();
+		context.storageScopeOrigins = std::make_unique<ParseContext::StorageScopeOrigins>();
 		fs::path directory = fs::absolute(cacheDirectory) / "native-v1";
 		IncrementalCacheDirectory storage(directory);
 		std::string compilerIdentity = compilerBuildIdentity(compilerPath);
@@ -943,6 +944,9 @@ bool compileIncrementally(
 		statistics.fileObservationRequests = recording->observationRequests();
 		statistics.fileObservationsComputed = recording->observationsComputed();
 		statistics.fileObservationsReused = recording->observationsReused();
+		statistics.inferenceStorageOriginsIndexed =
+			context.storageScopeOrigins->instantiations.rowsIndexed() + context.storageScopeOrigins->invocations.rowsIndexed();
+		statistics.inferenceStorageIndicesBuilt = statistics.inferenceStorageOriginsIndexed ? 1 : 0;
 		statistics.totalMilliseconds = elapsedMilliseconds(compileStart);
 		if (showStatistics)
 			emitIncrementalStatistics(context, statistics);

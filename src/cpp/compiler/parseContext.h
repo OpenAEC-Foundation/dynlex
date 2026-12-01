@@ -11,6 +11,9 @@
 #include "sourceOwner.h"
 #include "syntaxConfig.h"
 #include "variableStorage.h"
+#ifndef __EMSCRIPTEN__
+#include "storageScopeOriginIndex.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -559,6 +562,14 @@ struct ParseContext {
 		std::tuple<std::shared_ptr<const VariableStorageScope>, const Expression *, size_t>,
 		std::shared_ptr<const VariableStorageScope>>
 		invocationStorageScopes;
+#ifndef __EMSCRIPTEN__
+	struct StorageScopeOrigins {
+		StorageScopeOriginIndex<decltype(instantiationStorageScopes)> instantiations;
+		StorageScopeOriginIndex<decltype(invocationStorageScopes)> invocations;
+	};
+	std::unique_ptr<StorageScopeOrigins> storageScopeOrigins;
+	void discardStorageScopes(const std::set<const VariableStorageScope *> &scopes);
+#endif
 	std::shared_ptr<const VariableStorageScope> storageScopeForInvocation(
 		const Expression *expression, size_t iteration = 0, std::shared_ptr<const VariableStorageScope> parentScope = {}
 	);

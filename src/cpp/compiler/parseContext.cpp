@@ -402,6 +402,9 @@ std::shared_ptr<const VariableStorageScope>
 ParseContext::storageScopeForInstantiation(Section *section, const InstantiationKey &key) {
 	auto identity = inferenceProducts ? inferenceProducts->storageIdentity(section, key) : std::nullopt;
 	auto [entry, inserted] = instantiationStorageScopes.try_emplace({section, key});
+#ifndef __EMSCRIPTEN__
+	auto previous = storageScopeOrigins ? entry->second : nullptr;
+#endif
 	if (identity) {
 		auto [logical, fresh] = logicalInstantiationScopes.try_emplace(*identity);
 		if (fresh)
@@ -412,14 +415,28 @@ ParseContext::storageScopeForInstantiation(Section *section, const Instantiation
 		frozenStorageIdentities[entry->second.get()] = *identity;
 	} else if (inserted || (inferenceProducts && frozenStorageIdentities.contains(entry->second.get())))
 		entry->second = std::make_shared<VariableStorageScope>();
+#ifndef __EMSCRIPTEN__
+	if (storageScopeOrigins && (inserted || previous != entry->second)) {
+		if (!inserted)
+			requireCompilerInvariant(
+				storageScopeOrigins->instantiations.remove(previous.get(), entry), "replaced storage origin is unindexed"
+			);
+		storageScopeOrigins->instantiations.add(entry);
+	}
+#endif
 	return entry->second;
 }
 
 void ParseContext::refineInstantiationStorageScope(
 	Section *section, const InstantiationKey &before, const InstantiationKey &after
 ) {
-	auto scope = instantiationStorageScopes.extract({section, before});
-	requireCompilerInvariant(!scope.empty(), "refined instantiation has no storage scope");
+	auto entry = instantiationStorageScopes.find({section, before});
+	requireCompilerInvariant(entry != instantiationStorageScopes.end(), "refined instantiation has no storage scope");
+#ifndef __EMSCRIPTEN__
+	if (storageScopeOrigins)
+		requireCompilerInvariant(storageScopeOrigins->instantiations.remove(entry), "refined storage origin is unindexed");
+#endif
+	auto scope = instantiationStorageScopes.extract(entry);
 	if (auto previous = frozenStorageIdentities.find(scope.mapped().get()); previous != frozenStorageIdentities.end()) {
 		logicalInstantiationScopes.erase(previous->second);
 		frozenStorageIdentities.erase(previous);
@@ -428,8 +445,30 @@ void ParseContext::refineInstantiationStorageScope(
 		logicalInstantiationScopes[*identity] = scope.mapped();
 		frozenStorageIdentities[scope.mapped().get()] = *identity;
 	}
-	instantiationStorageScopes.insert_or_assign({section, after}, std::move(scope.mapped()));
+#ifndef __EMSCRIPTEN__
+	if (storageScopeOrigins) {
+		if (auto replaced = instantiationStorageScopes.find({section, after}); replaced != instantiationStorageScopes.end())
+			requireCompilerInvariant(
+				storageScopeOrigins->instantiations.remove(replaced), "overwritten storage origin is unindexed"
+			);
+	}
+#endif
+	[[maybe_unused]] auto refined =
+		instantiationStorageScopes.insert_or_assign({section, after}, std::move(scope.mapped())).first;
+#ifndef __EMSCRIPTEN__
+	if (storageScopeOrigins)
+		storageScopeOrigins->instantiations.add(refined);
+#endif
 }
+
+#ifndef __EMSCRIPTEN__
+void ParseContext::discardStorageScopes(const std::set<const VariableStorageScope *> &scopes) {
+	for (const VariableStorageScope *scope : scopes) {
+		storageScopeOrigins->invocations.eraseScope(invocationStorageScopes, scope);
+		storageScopeOrigins->instantiations.eraseScope(instantiationStorageScopes, scope);
+	}
+}
+#endif
 
 std::shared_ptr<const VariableStorageScope> ParseContext::storageScopeForInvocation(
 	const Expression *expression, size_t iteration, std::shared_ptr<const VariableStorageScope> parentScope
@@ -439,8 +478,13 @@ std::shared_ptr<const VariableStorageScope> ParseContext::storageScopeForInvocat
 		parentScope = expression->owningSectionBody->storageScope;
 	const Expression *source = expression->reusableTemplateExpression ? expression->reusableTemplateExpression : expression;
 	auto [entry, inserted] = invocationStorageScopes.try_emplace({parentScope, source, iteration});
-	if (inserted)
+	if (inserted) {
 		entry->second = std::make_shared<VariableStorageScope>();
+#ifndef __EMSCRIPTEN__
+		if (storageScopeOrigins)
+			storageScopeOrigins->invocations.add(entry);
+#endif
+	}
 	return entry->second;
 }
 
