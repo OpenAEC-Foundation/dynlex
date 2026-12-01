@@ -205,7 +205,6 @@ install_macos_deps() {
         done
     fi
 
-    local missing_formulas=()
     local formula
     local formulas=(nlohmann-json freetype glfw vulkan-loader molten-vk)
     local rustup_directory=""
@@ -215,12 +214,6 @@ install_macos_deps() {
         formulas+=(rustup)
     fi
     formulas+=(spirv-tools)
-    for formula in "${formulas[@]}"; do
-        if ! brew list --formula --versions "$formula" >/dev/null 2>&1; then
-            missing_formulas+=("$formula")
-        fi
-    done
-
     local tool_formulas=(
         cmake cmake
         ninja ninja
@@ -234,13 +227,13 @@ install_macos_deps() {
         tool="${tool_formulas[index]}"
         formula="${tool_formulas[index + 1]}"
         if ! command -v "$tool" >/dev/null 2>&1; then
-            missing_formulas+=("$formula")
+            formulas+=("$formula")
         fi
     done
 
-    if [ ${#missing_formulas[@]} -gt 0 ]; then
-        HOMEBREW_NO_INSTALL_UPGRADE=1 brew install "${missing_formulas[@]}"
-    fi
+    # Refresh required formulas even when a runner image already contains them.
+    # Otherwise ARM and Intel payloads can retain different runtime versions.
+    brew install "${formulas[@]}"
     if [[ -z "$bootstrap_cc" ]]; then
         local bootstrap_prefix
         if brew list --formula --versions "llvm@$CLANG_VERSION" >/dev/null 2>&1; then
