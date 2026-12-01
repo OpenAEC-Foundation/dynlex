@@ -1,6 +1,45 @@
 """LLVM optimization rechecks changed units and their imported callees."""
 
-def check_optimization_units(root, build):
+from concurrent.futures import ThreadPoolExecutor
+import json
+import subprocess
+
+
+def check_parallel_optimization_publication(root, compiler):
+    root.mkdir()
+    source = root / "main.dl"
+    expected = ''.join(f'part{index}\n' for index in range(24))
+    source.write_text(
+        'integer means: @intrinsic("type", "int")\n' +
+        ''.join(f'to part{index}: @intrinsic("discard", @intrinsic("call", "libc", "puts", '
+                f'integer, "part{index}"))\n' for index in range(24)) +
+        ''.join(f'part{index}\n' for index in range(24)))
+
+    def compile_program(index):
+        output = root / f'program-{index}.out'
+        result = subprocess.run(
+            [str(compiler), str(source), '-O2', '--cache-dir', str(root / 'cache'),
+             '--incremental-stats', '-o', str(output)], capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        lines = result.stderr.splitlines()
+        assert len(lines) == 1 and lines[0].startswith('incremental: '), result.stderr
+        stats = json.loads(lines[0].removeprefix('incremental: '))
+        result = subprocess.run([str(output)], capture_output=True, text=True, timeout=10)
+        assert (result.returncode, result.stdout, result.stderr) == (0, expected, ''), result
+        return stats
+
+    # Separate outputs share content-addressed optimization entries. Concurrent
+    # publishers must retain every unit and leave complete reusable products.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(compile_program, range(2)))
+    for stats in results:
+        assert stats['optimization_units_built'] + stats['optimization_units_reused'] >= 24, stats
+    warm = compile_program(0)
+    assert warm['frontend_reused'] and warm['optimization_units_built'] == 0, warm
+
+
+def check_optimization_units(root, build, compiler):
+    check_parallel_optimization_publication(root / "parallel-optimization", compiler)
     main = root / "optimization_units.dl"
     source = ('integer means: @intrinsic("type", "int")\n' +
               ''.join(f'to part{index}: @intrinsic("discard", @intrinsic("call", "libc", "puts", '

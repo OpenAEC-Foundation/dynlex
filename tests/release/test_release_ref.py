@@ -3,32 +3,27 @@
 
 import os
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
 from test_extension_release import ExtensionReleaseRefTests
+from git_repository_fixture import copy_repository, git, repository_snapshot
 
 
 VERIFIER = Path(__file__).resolve().parents[2] / "scripts" / "verify-release-ref.sh"
 
 
 class ReleaseRefTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.snapshot = repository_snapshot(cls, {"metadata/VERSION": b"2026.45.0\n"})
+        git(cls.snapshot, "update-ref", "refs/remotes/origin/master", "HEAD")
+
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="dynlex-release-ref-")
-        self.addCleanup(self.temporary.cleanup)
-        self.repository = Path(self.temporary.name)
-        self.git("init", "--initial-branch=master")
-        self.git("config", "user.name", "Release test")
-        self.git("config", "user.email", "release-test@example.invalid")
-        (self.repository / "metadata").mkdir()
-        (self.repository / "metadata/VERSION").write_text("2026.45.0\n", encoding="utf-8")
-        self.git("add", "metadata/VERSION")
-        self.git("commit", "-m", "Accepted release")
-        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        self.repository = copy_repository(self, self.snapshot)
 
     def git(self, *arguments: str) -> None:
-        subprocess.run(["git", *arguments], cwd=self.repository, check=True, capture_output=True)
+        git(self.repository, *arguments)
 
     def verify(self, ref_type: str, ref: str, accepted: bool, message: str = "") -> None:
         result = subprocess.run(

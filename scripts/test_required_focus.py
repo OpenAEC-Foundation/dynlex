@@ -29,6 +29,7 @@ failed=0
     cases = {
         "numeric_literals": ("required",),
         "class_layout": ("required",),
+        "compiler_identity": ("required",),
         "fixture_runner": ("required",),
         "process_runner_contracts": ("required",),
         "incremental_compilation": ("required",),

@@ -145,6 +145,12 @@ assert.match(releaseWorkflow, /runner: windows-11-arm[\s\S]*architecture: arm64/
 assert.match(releaseWorkflow, /runner: macos-15[\s\S]*architecture: arm64/);
 assert.doesNotMatch(releaseWorkflow, /macos-14/);
 assert.match(releaseWorkflow, /runner: macos-15-intel[\s\S]*architecture: x64/);
+for (const job of ["build-macos", "smoke-macos"]) {
+  const definition = releaseWorkflow.match(new RegExp(`  ${job}:[\\s\\S]*?(?=\\n  [a-z][a-z-]+:|$)`))[0];
+  assert.match(definition, /runner: macos-15\n[\s\S]*?metal_argument_buffers: "1"/);
+  assert.match(definition, /runner: macos-15-intel\n[\s\S]*?metal_argument_buffers: "0"/);
+  assert.match(definition, /MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS: \$\{\{ matrix\.metal_argument_buffers \}\}/);
+}
 assert.match(
   releaseWorkflow,
   /package-windows:[\s\S]*runs-on: windows-2025[\s\S]*azure\/artifact-signing-action@v2/,

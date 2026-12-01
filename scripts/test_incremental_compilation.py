@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix="dynlex-incremental-test-") as temporary
     if mode in ([], ["--regression-native"]):
         check_leaf_dependency_cascade(root, build)
         check_optimized_function_reuse(root, build)
-        check_optimization_units(root, build)
+        check_optimization_units(root, build, compiler)
         check_body_resolution_units(root, build)
         check_section_analysis_work(root, build)
         check_optimized_native_codegen(root, build)

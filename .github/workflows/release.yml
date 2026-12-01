@@ -293,10 +293,15 @@ jobs:
           - runner: macos-15
             architecture: arm64
             machine_architecture: arm64
+            metal_argument_buffers: "1"
           - runner: macos-15-intel
             architecture: x64
             machine_architecture: x86_64
+            metal_argument_buffers: "0"
     runs-on: ${{ matrix.runner }}
+    # Intel's virtual Metal device lacks argument encoders (MoltenVK #2373).
+    env:
+      MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS: ${{ matrix.metal_argument_buffers }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -828,11 +833,14 @@ jobs:
         include:
           - runner: macos-15
             machine_architecture: arm64
+            metal_argument_buffers: "1"
           - runner: macos-15-intel
             machine_architecture: x86_64
+            metal_argument_buffers: "0"
     runs-on: ${{ matrix.runner }}
     needs: [package-macos]
     env:
+      MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS: ${{ matrix.metal_argument_buffers }}
       APPLE_APPLICATION_SIGNING_IDENTITY: ${{ vars.APPLE_APPLICATION_SIGNING_IDENTITY }}
       APPLE_INSTALLER_SIGNING_IDENTITY: ${{ vars.APPLE_INSTALLER_SIGNING_IDENTITY }}
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}

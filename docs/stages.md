@@ -1444,6 +1444,10 @@ messages, allowing wording-only edits to rerender both whole-build and concrete-
 error products.
 The compiler linker build ID (or executable content digest when the format has no
 build ID), effective compiler options and host CPU features identify the computation. Modification timestamps are never a correctness criterion.
+Mach-O executables use their linker UUID. Universal executables select the process's
+CPU type and subtype before inspecting that slice, so the installed universal
+compiler and its thin native build share an identity. A missing or invalid process
+slice is an error.
 Build-ID inspection opens binary bytes without a null-terminator requirement,
 so page-aligned compiler executables are mapped instead of copied in full.
 The cache's size limit evicts entries by successful access time. Reading a
@@ -1899,7 +1903,8 @@ pipeline before summary construction, so import decisions use simplified body si
 The combined ThinLTO index supplies
 optimization cache keys that include imported callees, linkage decisions and target
 configuration. A changed callee therefore reoptimizes affected importing units. The
-single-worker backend stores optimized bitcode and a separate summary of each unit's
+backend uses at most two workers, bounded by the available physical cores, and
+stores optimized bitcode and a separate summary of each unit's
 definitions and references. The native emitter follows these summaries from the
 original exported roots. It omits units whose callers were fully inlined, without
 combining their LLVM modules or lowering their bodies. Unit preparation keeps
