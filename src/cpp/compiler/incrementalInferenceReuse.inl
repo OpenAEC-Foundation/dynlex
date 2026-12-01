@@ -194,9 +194,8 @@ Json captureInferenceFactClasses(
 	const Json &summary, const InferenceValueIdentities &identities, InferenceClassSnapshot &classSnapshot
 ) {
 	std::set<std::string> required;
-	(void)remapInferenceSummaryTypes(summary, [&](const Json &type) {
+	forEachInferenceSummaryType(summary, [&](const Json &type) {
 		collectInferenceClassDependencies(type, required);
-		return nullptr;
 	});
 	return captureInferenceClasses(required, identities, classSnapshot);
 }
