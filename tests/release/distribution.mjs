@@ -172,7 +172,15 @@ assert.doesNotMatch(releaseWorkflow, /windows-build\/CPackConfig\.cmake/);
 assert.match(windowsPackaging, /cmake -S[\s\S]*cmake\/windows-installer/);
 assert.match(windowsPackaging, /verify-windows-installer-payload\.ps1/);
 assert.match(releaseWorkflow, /lipo -create/);
-assert.match(releaseWorkflow, /lipo -verify_arch arm64 x86_64/);
+const architectureChecks = releaseWorkflow.replace(/\\\n[ \t]*/g, " ")
+  .split("\n")
+  .map(line => line.trim())
+  .filter(line => line.startsWith("lipo ") && line.includes("-verify_arch"));
+assert.equal(architectureChecks.length, 4);
+for (const command of architectureChecks) {
+  assert.match(command, /^lipo "[^"]+" -verify_arch arm64 x86_64$/,
+    "Apple lipo requires the input file before the variable-length architecture list");
+}
 assert.match(releaseWorkflow, /stage-macos-dependencies\.sh/);
 assert.match(
   releaseWorkflow,
@@ -180,7 +188,7 @@ assert.match(
 );
 assert.match(
   releaseWorkflow,
-  /usr\/local\/lib\/dynlex\/libdynlex_runtime\.a\|[\s\S]*lipo -create[\s\S]*ARM64_ROOT\/usr\/local\/lib\/dynlex\/libdynlex_runtime\.a[\s\S]*X64_ROOT\/usr\/local\/lib\/dynlex\/libdynlex_runtime\.a[\s\S]*lipo -verify_arch arm64 x86_64[\s\S]*UNIVERSAL_ROOT\/usr\/local\/lib\/dynlex\/libdynlex_runtime\.a/,
+  /usr\/local\/lib\/dynlex\/libdynlex_runtime\.a\|[\s\S]*lipo -create[\s\S]*ARM64_ROOT\/usr\/local\/lib\/dynlex\/libdynlex_runtime\.a[\s\S]*X64_ROOT\/usr\/local\/lib\/dynlex\/libdynlex_runtime\.a[\s\S]*lipo "\$UNIVERSAL_ROOT\/usr\/local\/lib\/dynlex\/libdynlex_runtime\.a" -verify_arch arm64 x86_64/,
 );
 for (const macosRuntimeArtifact of [
   "libvulkan.dylib",

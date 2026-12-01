@@ -480,12 +480,11 @@ jobs:
             universal_library="$UNIVERSAL_ROOT/usr/local/lib/dynlex/dependencies/$library_name"
             test -f "$x64_library"
             lipo -create "$arm64_library" "$x64_library" -output "$universal_library"
-            lipo -verify_arch arm64 x86_64 "$universal_library"
+            lipo "$universal_library" -verify_arch arm64 x86_64
           done < <(find "$ARM64_ROOT/usr/local/lib/dynlex/dependencies" \
             -maxdepth 1 -type f -name '*.dylib' -print | LC_ALL=C sort)
-          lipo -verify_arch arm64 x86_64 "$UNIVERSAL_ROOT/usr/local/bin/dynlex"
-          lipo -verify_arch arm64 x86_64 \
-            "$UNIVERSAL_ROOT/usr/local/lib/dynlex/libdynlex_runtime.a"
+          lipo "$UNIVERSAL_ROOT/usr/local/bin/dynlex" -verify_arch arm64 x86_64
+          lipo "$UNIVERSAL_ROOT/usr/local/lib/dynlex/libdynlex_runtime.a" -verify_arch arm64 x86_64
 
 
           while IFS= read -r library; do
@@ -762,7 +761,7 @@ jobs:
           sudo installer -pkg "$PKG" -target /
           DYNLEX_BIN="/usr/local/bin/dynlex"
           test -x "$DYNLEX_BIN"
-          lipo -verify_arch arm64 x86_64 "$DYNLEX_BIN"
+          lipo "$DYNLEX_BIN" -verify_arch arm64 x86_64
           ./scripts/verify-macos-signature.sh "$PKG" "$DYNLEX_BIN"
           SMOKE_ROOT="$RUNNER_TEMP/dynlex-package-smoke"
           rm -rf "$SMOKE_ROOT"
