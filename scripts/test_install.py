@@ -166,7 +166,7 @@ class LinuxDependencyInstallerTests(unittest.TestCase):
 
 class MacOSDependencyInstallerTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "macOS installer requires a POSIX host")
-    def test_existing_tools_are_not_reinstalled_or_upgraded(self) -> None:
+    def test_runtime_formulas_refresh_while_existing_tools_are_reused(self) -> None:
         for cache_available in (False, True):
             for rustup_available in (False, True):
                 with self.subTest(cache_available=cache_available, rustup_available=rustup_available):
@@ -295,6 +295,7 @@ printf '%s\\n' "$MOCK_ROOT/opt/llvm@20"
             })
             environment.pop("DYNLEX_LLVM_BOOTSTRAP_CC", None)
             environment.pop("DYNLEX_LLVM_BOOTSTRAP_CXX", None)
+            environment.pop("HOMEBREW_NO_INSTALL_UPGRADE", None)
 
             bash = shutil.which("bash")
             self.assertIsNotNone(bash)
@@ -313,11 +314,11 @@ printf '%s\\n' "$MOCK_ROOT/opt/llvm@20"
             self.assertEqual(
                 install_commands,
                 [
-                    "install nlohmann-json glfw vulkan-loader molten-vk "
+                    "install nlohmann-json freetype glfw vulkan-loader molten-vk "
                     + ("" if rustup_available else "rustup ") + "spirv-tools ninja",
                 ],
             )
-            self.assertIn("install-upgrade=1", brew_commands)
+            self.assertIn("install-upgrade=", brew_commands)
 
             self.assertEqual(
                 github_path.read_text(encoding="utf-8"),
