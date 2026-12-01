@@ -1444,6 +1444,10 @@ messages, allowing wording-only edits to rerender both whole-build and concrete-
 error products.
 The compiler linker build ID (or executable content digest when the format has no
 build ID), effective compiler options and host CPU features identify the computation. Modification timestamps are never a correctness criterion.
+Mach-O executables use their linker UUID. Universal executables select the process's
+CPU type and subtype before inspecting that slice, so the installed universal
+compiler and its thin native build share an identity. A missing or invalid process
+slice is an error.
 Build-ID inspection opens binary bytes without a null-terminator requirement,
 so page-aligned compiler executables are mapped instead of copied in full.
 The cache's size limit evicts entries by successful access time. Reading a

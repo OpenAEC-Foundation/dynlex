@@ -23,11 +23,10 @@ std::string compilerBuildIdentity(const std::string &argv0) {
 	auto buffer = llvm::MemoryBuffer::getFile(executable, false, false);
 	if (!buffer)
 		throw std::runtime_error("cannot read compiler executable: " + buffer.getError().message());
-	auto object = llvm::object::ObjectFile::createObjectFile((*buffer)->getMemBufferRef());
-	if (!object)
-		throw std::runtime_error("cannot inspect compiler executable: " + llvm::toString(object.takeError()));
-	llvm::object::BuildIDRef buildId = llvm::object::getBuildID(object->get());
-	if (!buildId.empty())
-		return "build-id:" + llvm::toHex(buildId, true);
+	auto identity = compilerObjectBuildIdentity((*buffer)->getMemBufferRef(), llvm::Triple(llvm::sys::getProcessTriple()));
+	if (!identity)
+		throw std::runtime_error("cannot inspect compiler executable: " + llvm::toString(identity.takeError()));
+	if (*identity)
+		return **identity;
 	return "sha256:" + digestFile(executable);
 }
