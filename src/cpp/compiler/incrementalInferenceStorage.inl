@@ -65,26 +65,12 @@ class InferenceStorageIdentities {
 		return std::optional<Json>{std::in_place, sourceIndex.definition(reference)};
 	}
 
-	void indexScopeOrigins() {
-		sourceIndex.recordStorageIndex(context.instantiationStorageScopes.size() + context.invocationStorageScopes.size());
-		for (const auto &[key, scope] : context.instantiationStorageScopes)
-			instantiations.emplace(scope.get(), &key);
-		for (const auto &[key, scope] : context.invocationStorageScopes)
-			invocations.emplace(scope.get(), &key);
-		indexedScopes = true;
-	}
 	const std::pair<Section *, InstantiationKey> *instantiationOrigin(const VariableStorageScope *scope) {
-		if (!indexedScopes)
-			indexScopeOrigins();
-		auto found = instantiations.find(scope);
-		return found == instantiations.end() ? nullptr : found->second;
+		return context.storageScopeOrigins->instantiations.find(scope);
 	}
 	const std::tuple<std::shared_ptr<const VariableStorageScope>, const Expression *, size_t> *
 	invocationOrigin(const VariableStorageScope *scope) {
-		if (!indexedScopes)
-			indexScopeOrigins();
-		auto found = invocations.find(scope);
-		return found == invocations.end() ? nullptr : found->second;
+		return context.storageScopeOrigins->invocations.find(scope);
 	}
 
 	std::optional<Json> encodeScope(const std::shared_ptr<const VariableStorageScope> &scope) {
@@ -92,18 +78,16 @@ class InferenceStorageIdentities {
 			return Json(nullptr);
 		if (auto frozen = context.frozenStorageIdentities.find(scope.get()); frozen != context.frozenStorageIdentities.end())
 			return Json::parse(frozen->second);
-		if (!indexedScopes)
-			indexScopeOrigins();
 		if (auto found = encodedScopes.find(scope.get()); found != encodedScopes.end())
 			return found->second;
 		std::optional<Json> result;
-		if (auto found = instantiations.find(scope.get()); found != instantiations.end()) {
-			const auto &[section, key] = *found->second;
+		if (auto origin = instantiationOrigin(scope.get())) {
+			const auto &[section, key] = *origin;
 			result = encodeInferenceKey(key, identities);
 			if (result)
 				(*result)["owner"] = paths.at(section);
-		} else if (auto found = invocations.find(scope.get()); found != invocations.end()) {
-			const auto &[parent, expression, iteration] = *found->second;
+		} else if (auto origin = invocationOrigin(scope.get())) {
+			const auto &[parent, expression, iteration] = *origin;
 			auto parentIdentity = encodeScope(parent);
 			auto site = encodeExpression(expression);
 			if (parentIdentity && site)
@@ -146,11 +130,5 @@ class InferenceStorageIdentities {
 	const std::map<const Section *, std::string> &paths;
 	const InferenceValueIdentities &identities;
 	const InferenceSourceIndex &sourceIndex;
-	std::unordered_map<const VariableStorageScope *, const std::pair<Section *, InstantiationKey> *> instantiations;
-	std::unordered_map<
-		const VariableStorageScope *,
-		const std::tuple<std::shared_ptr<const VariableStorageScope>, const Expression *, size_t> *>
-		invocations;
 	std::unordered_map<const VariableStorageScope *, std::optional<Json>> encodedScopes;
-	bool indexedScopes = false;
 };

@@ -208,8 +208,23 @@ assert.match(
 );
 assert.match(windowsPeVerifier, /verify-executable-architecture\.py/);
 assert.match(windowsPeVerifier, /verify-windows-runtime-dependencies\.py/);
+const windowsSmokeDefinition = releaseWorkflow.match(/  smoke-windows:[\s\S]*?(?=\n  smoke-macos:)/)[0];
+assert.match(windowsSmokeDefinition, /msys2\/setup-msys2@v2/,
+  "Windows installer graphics checks require a software Vulkan driver on GPU-less runners");
+for (const architecture of ["clang-x86_64", "clang-aarch64"]) {
+  assert.match(windowsSmokeDefinition, new RegExp(`mingw-w64-${architecture}-mesa`));
+}
+assert.match(windowsSmokeDefinition, /windows_vulkan_driver\.ps1[\s\S]*windows_installer_smoke\.ps1/);
+assert.match(windowsSmokeDefinition, /if: \$\{\{ always\(\) \}\}[\s\S]*windows_vulkan_driver\.ps1[\s\S]*-Remove/);
+const windowsInstallerSmoke = fs.readFileSync(new URL("./windows_installer_smoke.ps1", import.meta.url), "utf8");
+const windowsVulkanDriver = fs.readFileSync(new URL("./windows_vulkan_driver.ps1", import.meta.url), "utf8");
+assert.match(windowsVulkanDriver, /HKLM:\\SOFTWARE\\Khronos\\Vulkan\\Drivers/);
+assert.match(windowsVulkanDriver, /New-ItemProperty[\s\S]*-PropertyType DWord[\s\S]*-Value 0/);
+assert.match(windowsVulkanDriver, /Remove-ItemProperty/);
+assert.match(windowsVulkanDriver, /ICD\.library_path\s*=/);
+assert.doesNotMatch(windowsVulkanDriver, /VK_ICD_FILENAMES|VK_DRIVER_FILES/);
 assert.match(
-  releaseWorkflow,
+  windowsSmokeDefinition + windowsInstallerSmoke,
   /smoke-windows:[\s\S]*PATH = "\$env:SystemRoot\\System32;\$env:SystemRoot"[\s\S]*graphics_window_should_close_boolean/,
 );
 assert.match(
@@ -221,13 +236,16 @@ assert.match(
   /smoke-linux:[\s\S]*graphics_window_should_close_boolean/,
 );
 for (const smokeJob of ["smoke-windows", "smoke-macos"]) {
+  const definition = smokeJob === "smoke-windows"
+    ? windowsSmokeDefinition + windowsInstallerSmoke
+    : releaseWorkflow.match(/  smoke-macos:[\s\S]*?(?=\n  publish-release:)/)[0];
   assert.match(
-    releaseWorkflow,
-    new RegExp(`${smokeJob}:[\\s\\S]*font_link_smoke\\.dl`),
+    definition,
+    /font_link_smoke\.dl/,
   );
   assert.match(
-    releaseWorkflow,
-    new RegExp(`${smokeJob}:[\\s\\S]*graphics_hidden_window_smoke\\.dl`),
+    definition,
+    /graphics_hidden_window_smoke\.dl/,
   );
 }
 assert.match(releaseWorkflow, /smoke-linux:[\s\S]*sudo apt-get install --yes xvfb mesa-vulkan-drivers[\s\S]*test_release_fixtures\.py "\$DYNLEX_BIN" --run/);
