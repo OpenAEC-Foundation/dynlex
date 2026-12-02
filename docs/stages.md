@@ -1117,7 +1117,10 @@ generated function clears the caller's instruction location, so an empty or
 fully folded body cannot inherit the caller's debug scope.
 
 Wasm builds with `--debug-execution` emit authored source points and function entry/exit
-hooks instead of using GDB. Each point records visible declaration identities, addresses
+hooks instead of using GDB. Runtime parameter bindings publish their finalized callable
+argument types before body emission. A parameter used only through an argument-pack
+capture has no ordinary variable-expression read for a body scan to recover.
+Each point records visible declaration identities, addresses
 and a type graph derived from the target data layout. Address tables live in the entry
 block, so repeated loop pauses do not grow the stack. The browser worker uses JavaScript
 Promise Integration to suspend the actual Wasm stack, inspect memory while paused and
