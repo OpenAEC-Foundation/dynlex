@@ -1,0 +1,13 @@
+class:
+    patterns:
+        holder
+    members:
+        value as @intrinsic("type", "int", 32)
+function [consume] {arguments:values}:
+    replacement:
+        @intrinsic("discard", @intrinsic("extract element", values, 0))
+function [touch] {item}:
+    execute:
+        consume item
+touch 1
+touch @intrinsic("construct", holder, 2)
