@@ -204,6 +204,10 @@ llvm::Function *generateSpecializedFunction(
 	builder.SetInsertPoint(entry);
 	builder.SetCurrentDebugLocation({});
 
+	requireCompilerInvariant(
+		activeInst.body != nullptr, "inferred function instantiation is missing its owned expression body"
+	);
+
 	// Set up parameter bindings by declaration identity.
 	requireCompilerInvariant(activeInst.argumentTypes == argTypes, "Codegen argTypes diverged from instantiation signature");
 	std::vector<VariableReference *> parameterDefinitions(paramBindings.size());
@@ -233,15 +237,16 @@ llvm::Function *generateSpecializedFunction(
 				parameterDefinitions[parameterIndex] != nullptr, "runtime function parameter has no declaration identity"
 			);
 			context.codegenParameterBindings[parameterDefinitions[parameterIndex]] = &arg;
+			// The callable ABI owns parameter types even when all reads are
+			// captured inside a compile-time argument pack.
+			context.finalizedVariableTypes[variableStorageKey(parameterDefinitions[parameterIndex], activeInst.body.get())] =
+				argTypes[parameterIndex];
 		}
 		argIdx++;
 	}
 	context.currentCodegenInstantiation = &activeInst;
 
 	// Generate function body
-	requireCompilerInvariant(
-		activeInst.body != nullptr, "inferred function instantiation is missing its owned expression body"
-	);
 	// Parameters this call's match did not bind (their choice alternative was
 	// not taken) live as locals of this instantiation and need storage here;
 	// Bound parameters are skipped because they resolve through codegenParameterBindings.
