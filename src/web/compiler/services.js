@@ -54,11 +54,12 @@ export function createCompilerServices(base, dependencyUrl) {
       throw new Error(`Unknown language operation: ${payload.operation}`);
     },
     async program(payload, { signal, emit }) {
+      const { resultFiles = [] } = payload;
       if (!artifacts.has(payload.artifact)) throw new Error('Unknown compiler artifact');
       const {wasm, files} = artifacts.get(payload.artifact); artifacts.delete(payload.artifact);
       const worker = new WorkerConnection(new URL('run-worker.js', base)); runners.add(worker);
       try {
-        return await worker.request('run', { wasm, files, outputLimit: payload.outputLimit }, { signal,
+        return await worker.request('run', { wasm, files, outputLimit: payload.outputLimit, resultFiles }, { signal,
           transfer: [...new Set([wasm.buffer, ...Object.values(files).map(data => data.buffer)])], event: event => emit({ ...event, invocation: payload.invocation }) });
       } finally { worker.close(); runners.delete(worker); }
     }

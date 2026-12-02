@@ -1,4 +1,5 @@
 import { buildRuntimeImports, createRuntimeFilesystem, inspectRuntimeWasmLayout } from './runtimeImports.js';
+import { collectProgramResults } from './program-results.js';
 
 // Every invocation runs in its own disposable worker. Termination interrupts a
 // program even when it never yields, prints, or reaches an instrumented line.
@@ -31,7 +32,8 @@ self.onmessage = async ({ data: { id, payload } }) => {
     self.postMessage({ id, event: { type: 'program-started' } });
     instance.exports.main();
     flush();
-    self.postMessage({ id, result: { milliseconds: performance.now() - start } });
+    const files=collectProgramResults(filesystem,payload.resultFiles,payload.outputLimit);
+    self.postMessage({ id, result: { milliseconds: performance.now() - start, files } });
   } catch (error) {
     flush();
     console.error('DynLex program:', error);
