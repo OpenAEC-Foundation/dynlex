@@ -56,13 +56,14 @@ export function createCompilerServices(base, dependencyUrl) {
       throw new Error(`Unknown language operation: ${payload.operation}`);
     },
     async program(payload, { signal, emit }) {
+      const { resultFiles = [] } = payload;
       if (!artifacts.has(payload.artifact)) throw new Error('Unknown compiler artifact');
       const { wasm, files, debugged } = artifacts.get(payload.artifact); artifacts.delete(payload.artifact);
       if (runners.has(payload.invocation)) throw new Error('Program invocation is already running');
       const worker = new WorkerConnection(new URL('run-worker.js', base)); runners.set(payload.invocation, worker);
       try {
         return await worker.request('run', { wasm, files, outputLimit: payload.outputLimit,
-          debugged, breakpoints: payload.breakpoints }, { signal,
+          debugged, breakpoints: payload.breakpoints, resultFiles }, { signal,
           transfer: [...new Set([wasm.buffer, ...Object.values(files).map(data => data.buffer)])], event: event => emit({ ...event, invocation: payload.invocation }) });
       } finally { worker.close(); runners.delete(payload.invocation); }
     },

@@ -1,6 +1,7 @@
 import { buildRuntimeImports, createRuntimeFilesystem, inspectRuntimeWasmLayout } from './runtimeImports.js';
 import { ProgramDebugger } from './debugger.js';
 import { readCString } from './runtimeFilesystem.js';
+import { collectProgramResults } from './program-results.js';
 
 let debuggerSession;
 
@@ -55,7 +56,8 @@ self.onmessage = async ({ data: { id, type, payload } }) => {
     if (payload.debugged) await WebAssembly.promising(instance.exports.main)();
     else instance.exports.main();
     flush();
-    self.postMessage({ id, result: { milliseconds: performance.now() - start } });
+    const files=collectProgramResults(filesystem,payload.resultFiles,payload.outputLimit);
+    self.postMessage({ id, result: { milliseconds: performance.now() - start, files } });
   } catch (error) {
     flush();
     console.error('DynLex program:', error);
