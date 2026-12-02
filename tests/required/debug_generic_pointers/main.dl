@@ -1,0 +1,7 @@
+class:
+    patterns:
+        cell
+    members:
+        value
+@intrinsic("store", reference, @intrinsic("construct", @intrinsic("add pointer depth", cell)))
+@intrinsic("discard", reference)

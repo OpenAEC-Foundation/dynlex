@@ -1121,7 +1121,8 @@ hooks instead of using GDB. Runtime parameter bindings publish their finalized c
 argument types before body emission. A parameter used only through an argument-pack
 capture has no ordinary variable-expression read for a body scan to recover.
 Each point records visible declaration identities, addresses
-and a type graph derived from the target data layout. Address tables live in the entry
+and a type graph derived from the target data layout. Pointer metadata expands only
+concrete runtime pointee types; pointers to generic types remain opaque addresses. Address tables live in the entry
 block, so repeated loop pauses do not grow the stack. The browser worker uses JavaScript
 Promise Integration to suspend the actual Wasm stack, inspect memory while paused and
 resume execution. Step depth follows the instrumented call stack; variable references

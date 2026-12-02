@@ -46,7 +46,7 @@ struct Types {
 		if (type.isPointer()) {
 			entry["kind"] = "pointer";
 			--type.pointerDepth;
-			if (type.isRuntimeValueType())
+			if (type.isRuntimeValueType() && type.isConcrete())
 				entry["element"] = add(type);
 		} else if (type.kind == DataType::Kind::Class) {
 			entry["kind"] = "struct";
