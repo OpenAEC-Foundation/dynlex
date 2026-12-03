@@ -186,6 +186,19 @@ static bool namesVisibleSingleWordFunction(const MatchProgress &progress, std::s
 	return !named.visibleDefinitions().empty();
 }
 
+static bool capturesSectionDeclaration(const PatternTreeNode &node) {
+	for (const auto &[definition, occurrences] : node.definitionOccurrences) {
+		const DataSectionDefinition *data = definition->section->dataSection.get();
+		if (!data || data->declarationParameter.empty())
+			continue;
+		for (const auto &occurrence : occurrences) {
+			if (matchedPatternParameterElement(definition, data->declarationParameter, occurrence.startPos))
+				return true;
+		}
+	}
+	return false;
+}
+
 template <typename T>
 static std::vector<T> materializeSequence(const MatchSequence<T> &sequence, const std::vector<MatchSequenceNode<T>> &storage) {
 	std::vector<T> result;
@@ -696,20 +709,10 @@ MatchStep MatchProgress::step(MatchStorage &storage, const std::vector<PatternDe
 			// An explicitly named value is an operand before it is a nested
 			// call. Literal continuations retain their normal higher priority.
 			pushExplicitNamedCaptures();
-			// A declaration parameter binds source identifiers rather than
-			// evaluating them as an existing expression. It uses this same trie.
-			bool declarationCapture = false;
-			for (const auto &[definition, occurrences] : captureNode->definitionOccurrences) {
-				if (!definition->section->dataSection || definition->section->dataSection->declarationParameter.empty())
-					continue;
-				for (const auto &occurrence : occurrences) {
-					if (matchedPatternParameterElement(
-							definition, definition->section->dataSection->declarationParameter, occurrence.startPos
-						))
-						declarationCapture = true;
-				}
-			}
-			if (declarationCapture && sourceCharIndex == 0 && elementType == PatternElement::Type::VariableLike) {
+			// Only the section trie can contain declaration parameters. An
+			// expression nested in a section header switches to the function trie.
+			if (rootNode == context->patternTrees[static_cast<size_t>(SectionType::Section)] && sourceCharIndex == 0 &&
+				elementType == PatternElement::Type::VariableLike && capturesSectionDeclaration(*captureNode)) {
 				size_t length = 0;
 				for (size_t end = sourceElementIndex; end < patternReference->patternElements.size(); end++) {
 					const auto &part = patternReference->patternElements[end];
