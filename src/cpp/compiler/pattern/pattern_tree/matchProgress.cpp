@@ -812,6 +812,7 @@ MatchProgress MatchProgress::resumeParent(
 	MatchStorage &storage, const MatchProgress &parentProgress, const CompletedMatchProgress &submatch
 ) {
 	requireCompilerInvariant(submatch.match != nullptr, "cannot resume a pattern match from a null submatch");
+	storage.resumedSubmatch = true;
 	MatchProgress resumed = parentProgress;
 	if (resumed.context->compilationStage >= ParseContext::CompilationStage::ResolvedPatternPrecedence) {
 		requireCompilerInvariant(!submatch.match->matchingDefinitions.empty(), "matched operand has no definition");

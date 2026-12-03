@@ -400,7 +400,8 @@ class InferenceBodyWriter {
 			);
 		return Json::array(
 			{sources.node(item->matchedEndNode), std::move(definitions), item->lineStartPos, item->lineEndPos, std::move(nodes),
-			 std::move(variables), std::move(literals), std::move(submatches), std::move(arguments)}
+			 std::move(variables), std::move(literals), std::move(submatches), std::move(arguments),
+			 item->matchedWithoutSubmatchContinuation}
 		);
 	}
 	Json expressionRecord(const Expression &item) {

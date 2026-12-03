@@ -242,6 +242,7 @@ struct ParseContext {
 	size_t bodyResolutionMatchComputations = 0;
 	size_t variableLikeCountReferencesScanned = 0;
 	size_t patternPrecedenceGraphEdges = 0;
+	size_t precedenceRematches = 0;
 	size_t pureValueSummaryHits = 0;
 	size_t preinferredPureValuesChecked = 0;
 	// On-demand signature probes are scoped to this compilation and never committed.

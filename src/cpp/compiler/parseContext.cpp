@@ -143,9 +143,14 @@ PatternMatch *ParseContext::match(
 		}
 		steps++;
 		std::vector<PatternDefinition *> visibleDefinitions = currentProgress.visibleDefinitions();
+		if (currentProgress.isComplete(visibleDefinitions)) {
+			auto match = new PatternMatch(currentProgress.materializeMatch(storage, visibleDefinitions));
+			// A resumed submatch can change both precedence checks and state
+			// deduplication. Retain the proof only if neither could occur.
+			match->matchedWithoutSubmatchContinuation = !storage.resumedSubmatch;
+			return finish(match);
+		}
 		MatchStep matchStep = currentProgress.step(storage, visibleDefinitions);
-		if (currentProgress.isComplete(visibleDefinitions))
-			return finish(new PatternMatch(currentProgress.materializeMatch(storage, visibleDefinitions)));
 		queue.pop_back();
 		queue.insert(
 			queue.end(), std::make_move_iterator(matchStep.nextMatches.begin()),

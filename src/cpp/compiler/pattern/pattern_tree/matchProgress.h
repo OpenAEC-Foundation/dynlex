@@ -201,6 +201,7 @@ struct MatchStorage {
 	std::vector<MatchSequenceNode<AcceptedLiteralMatch>> acceptedLiterals;
 	std::vector<MatchSequenceNode<const PatternMatch *>> subMatches;
 	std::vector<MatchSequenceNode<MatchedArgument>> orderedArguments;
+	bool resumedSubmatch = false;
 
 	MatchParentAlternatives *createParentAlternatives();
 	const MatchProgress *storeParent(MatchProgress progress);

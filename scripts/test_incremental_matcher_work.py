@@ -9,7 +9,7 @@ from pathlib import Path
 def matcher_records(segment, kinds=None):
     """Inspect selected matcher records without reconstructing compiler objects."""
     packed = segment.read_bytes().split(b"\n", 2)[2]
-    header = b"DynLex matcher results v6\n"
+    header = b"DynLex matcher results v7\n"
     assert packed.startswith(header)
     position = len(header)
     result = {}
@@ -67,6 +67,39 @@ def check_matcher_fingerprint_work(root, build):
         assert edited[1:] == build(False, entry=main)[1:]
     check_matcher_segment_reuse(root, build)
     check_classification_segment_eviction(root, build)
+    check_precedence_rematch_work(root, build)
+
+
+def check_precedence_rematch_work(root, build):
+    main = root / "precedence_rematch_work.dl"
+    declarations = '''integer means: @intrinsic("type", "int")
+function {integer:left} plus {integer:right}:
+    replacement: @intrinsic("add", left, right)
+function {integer:left} times {integer:right}:
+    before: $ plus $
+    replacement: @intrinsic("multiply", left, right)
+'''
+    main.write_text(declarations + '@intrinsic("return", @intrinsic("subtract", 3 times 4, 12))\n')
+    cold = build(entry=main)
+    assert cold[0]['precedence_rematches'] == 0, "an operator with atomic operands repeated its syntax search"
+    assert cold[1:] == build(False, entry=main)[1:]
+    main.write_text(declarations + 'to elsewhere: @intrinsic("discard", 1)\n'
+                    '@intrinsic("return", @intrinsic("subtract", 3 times 4, 12))\n')
+    replayed = build(entry=main)
+    assert replayed[0]["matcher_cache_hits"] > 0
+    assert replayed[0]["precedence_rematches"] == 0, "replayed atomic operands repeated their syntax search"
+    assert replayed[1:] == build(False, entry=main)[1:]
+
+    main.write_text(declarations + '@intrinsic("return", @intrinsic("subtract", 2 plus 3 times 4, 14))\n')
+    ordinary = build(entry=main)
+    assert ordinary[1:] == build(False, entry=main)[1:]
+
+    reversed_precedence = declarations.replace('    before: $ plus $\n', '    after: $ plus $\n')
+    main.write_text(reversed_precedence + '@intrinsic("return", @intrinsic("subtract", 2 plus 3 times 4, 20))\n')
+    edited = build(entry=main)
+    assert ordinary[0]['precedence_rematches'] + edited[0]['precedence_rematches'] > 0, \
+        "no syntax rematch repaired the operand rejected by precedence"
+    assert edited[1:] == build(False, entry=main)[1:]
 
 
 def check_matcher_segment_reuse(root, build):

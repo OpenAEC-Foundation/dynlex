@@ -20,7 +20,7 @@
 
 namespace {
 using Json = IncrementalMatcherCache::Json;
-constexpr std::string_view matcherCacheHeader = "DynLex matcher results v6\n";
+constexpr std::string_view matcherCacheHeader = "DynLex matcher results v7\n";
 
 // A failed lookup can inspect an orphaned trie node left by a definition that
 // was removed during resolution. The next process may build the same active
@@ -623,7 +623,9 @@ std::optional<PatternMatch *> IncrementalMatcherCache::restoreResult(
 		if (value[0] != 1)
 			throw std::runtime_error("invalid incremental matcher cache value kind");
 		auto restoreStarted = std::chrono::steady_clock::now();
+		bool matchedWithoutSubmatchContinuation = readLength(value, position) != 0;
 		PatternMatch match = restoreMatch(value, position, *reference);
+		match.matchedWithoutSubmatchContinuation = matchedWithoutSubmatchContinuation;
 		restoreMilliseconds +=
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - restoreStarted).count();
 		if (position != value.size())
@@ -657,6 +659,7 @@ void IncrementalMatcherCache::record(
 	requireCompilerInvariant(!reference->incrementalMatcherKey.empty(), "recorded matcher result has no input fingerprint");
 	if (match) {
 		std::string packed(1, '\1');
+		appendLength(packed, match->matchedWithoutSubmatchContinuation);
 		if (appendMatch(packed, *reference, *match)) {
 			recordValue(reference->incrementalMatcherKey, std::move(packed));
 		} else

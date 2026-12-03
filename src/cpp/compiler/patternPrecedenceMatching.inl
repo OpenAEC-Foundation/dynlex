@@ -52,7 +52,8 @@ static bool collectPrecedenceMatchChanges(ParseContext &context, PrecedenceMatch
 	std::vector<PatternReference *> candidates;
 	candidates.reserve(bodyReferences.size());
 	for (PatternReference *reference : bodyReferences) {
-		if (reference->match && matchMayChangeWithPrecedence(*reference->match))
+		if (reference->match && !reference->match->matchedWithoutSubmatchContinuation &&
+			matchMayChangeWithPrecedence(*reference->match))
 			candidates.push_back(reference);
 	}
 	context.resolutionCandidateCollectionMilliseconds += resolutionMilliseconds(collectionStart);
@@ -64,6 +65,7 @@ static bool collectPrecedenceMatchChanges(ParseContext &context, PrecedenceMatch
 		context.preparePrecedenceMatcherReplay(candidates);
 	context.resolutionReplaySetupMilliseconds += resolutionMilliseconds(replayStart);
 	auto matchStart = ResolutionClock::now();
+	context.precedenceRematches += candidates.size();
 	for (PatternReference *reference : candidates) {
 		auto match = std::unique_ptr<PatternMatch>(context.match(reference));
 		if (!match) {

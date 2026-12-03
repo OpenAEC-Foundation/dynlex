@@ -282,6 +282,7 @@ template <typename Statistics> void emitIncrementalStatistics(const ParseContext
 					  {"resolution_replay_setup_ms", context.resolutionReplaySetupMilliseconds},
 					  {"resolution_candidate_match_ms", context.resolutionCandidateMatchMilliseconds},
 					  {"precedence_graph_edges", context.patternPrecedenceGraphEdges},
+					  {"precedence_rematches", context.precedenceRematches},
 					  {"source_projections_reused", statistics.sourceProjectionWork.reused},
 					  {"source_projections_scanned", statistics.sourceProjectionWork.scanned},
 					  {"source_projection_mask_ms", statistics.sourceProjectionWork.maskMilliseconds},

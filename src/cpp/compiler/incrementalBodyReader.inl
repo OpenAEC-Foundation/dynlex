@@ -290,6 +290,7 @@ class InferenceBodyReader {
 				{argument.at(0).get<size_t>(), static_cast<MatchedArgument::Kind>(argument.at(1).get<int>()),
 				 expression(argument.at(2)), argument.at(3).get<size_t>(), argument.at(4).get<bool>()}
 			);
+		result.matchedWithoutSubmatchContinuation = item.at(9).get<bool>();
 		return result;
 	}
 	void restoreExpression(Expression &result, const Json &item) {

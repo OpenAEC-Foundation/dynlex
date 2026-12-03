@@ -306,8 +306,11 @@ later than its parent, including operands inside variadic captures. If implicit
 parameter discovery changes a declaration during this pass, resolution rebuilds
 the families and repeats to a fixed point. Operand grouping also consumes that
 same family order during type inference.
-The rematch pass sorts only references whose current match can be affected by
-precedence, preserving source order among equal locations.
+Matching records whether it resumed a completed nested match on the way to
+the first complete result. Without such a continuation, precedence could not
+have changed the search, so the existing match proceeds to type inference.
+Otherwise references with precedence-constrained matches are rematched in
+source order. `precedence_rematches` counts those lookups.
 Generated class accessors precede authored syntax through a shared graph node,
 so graph edges grow with accessor families and precedence targets rather than
 their product. Incremental build statistics report the resulting edge count.

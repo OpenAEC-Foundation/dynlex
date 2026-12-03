@@ -44,6 +44,7 @@ struct PatternMatch {
 	std::vector<AcceptedLiteralMatch> acceptedLiterals{};
 	std::vector<PatternMatch> subMatches{};
 	std::vector<MatchedArgument> orderedArguments{};
+	bool matchedWithoutSubmatchContinuation = false;
 
 	// Format signature from nodesPassed, e.g. "$ + $", "print $"
 	std::string toString() const {
