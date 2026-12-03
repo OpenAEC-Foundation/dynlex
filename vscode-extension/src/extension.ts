@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
 import * as net from 'net';
-import * as path from 'path';
-import * as fs from 'fs';
+import { createCompilerSetup } from './compilerSetup';
 import {
     LanguageClient,
     LanguageClientOptions,
@@ -12,9 +11,10 @@ import { buildManagedServerOptions } from './managedServer';
 import { registerLibraries } from './libraries';
 
 let client: LanguageClient | undefined;
+let clientCompiler: string | undefined;
+let startingServer: Promise<void> | undefined;
 let outputChannel: vscode.LogOutputChannel;
 let isShuttingDown = false;
-let extensionPath: string;
 let cursorClientId = '';
 let lastSentCursorKey: string | undefined;
 let instantiationHoverProvider: DynLexInstantiationHoverProvider | undefined;
@@ -107,19 +107,23 @@ class DynLexInstantiationHoverProvider implements vscode.HoverProvider {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-    extensionPath = context.extensionPath;
     cursorClientId = vscode.env.sessionId || `dynlex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     outputChannel = vscode.window.createOutputChannel('DynLex Language Server', { log: true });
     context.subscriptions.push(outputChannel);
 
     log('DynLex extension activating...');
-    log(`Extension path: ${extensionPath}`);
-
-    // Start the language server
-    void startLanguageServer(context);
-    registerLibraries(context, () => {
-        void stopLanguageServer().then(() => startLanguageServer(context));
-    });
+    log(`Extension path: ${context.extensionPath}`);
+    const compilerSetup = createCompilerSetup(context, logError);
+    const start = () => startLanguageServer(context, compilerSetup);
+    const restart = () => startingServer ?? stopLanguageServer().then(start);
+    const startForDocument = (document: vscode.TextDocument) => {
+        if (document.languageId === 'dynlex' && document.uri.scheme === 'file') {
+            void start();
+        }
+    };
+    context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(startForDocument));
+    vscode.workspace.textDocuments.forEach(startForDocument);
+    registerLibraries(context, () => { void restart(); });
 
     // Watch for file changes and notify the server
     const fileWatcher = vscode.workspace.createFileSystemWatcher('**/*.dl');
@@ -164,10 +168,16 @@ export function activate(context: vscode.ExtensionContext) {
     // Register debug adapter
     context.subscriptions.push(
         vscode.debug.registerDebugAdapterDescriptorFactory('dynlex', {
-            createDebugAdapterDescriptor() {
-                const serverPath = getServerPath();
-                const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-                return new vscode.DebugAdapterExecutable(serverPath, ['--dap'], { cwd });
+            async createDebugAdapterDescriptor() {
+                try {
+                    const serverPath = await compilerSetup.resolve();
+                    if (serverPath) {
+                        const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+                        return new vscode.DebugAdapterExecutable(serverPath, ['--dap'], { cwd });
+                    }
+                } catch (error) {
+                    reportCompilerResolutionError(error);
+                }
             }
         })
     );
@@ -176,7 +186,22 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.commands.registerCommand('dynlex.restartServer', () => {
             log('Restarting language server...');
-            void stopLanguageServer().then(() => startLanguageServer(context));
+            return restart();
+        }),
+        vscode.commands.registerCommand('dynlex.installCompiler', async () => {
+            if (!await compilerSetup.install()) {
+                return;
+            }
+            await startingServer;
+            try {
+                if (clientCompiler && clientCompiler !== await compilerSetup.resolve()) {
+                    await stopLanguageServer();
+                }
+            } catch (error) {
+                reportCompilerResolutionError(error);
+                return;
+            }
+            await start();
         })
     );
 
@@ -236,33 +261,9 @@ function logError(message: string) {
     console.error(`[DynLex ERROR] ${message}`);
 }
 
-function getServerPath(): string {
-    const config = vscode.workspace.getConfiguration('dynlex');
-    const configuredPath = config.get<string>('server.path');
-
-    if (configuredPath && configuredPath.length > 0) {
-        if (!path.isAbsolute(configuredPath) && vscode.workspace.workspaceFolders?.[0]) {
-            return path.join(vscode.workspace.workspaceFolders[0].uri.fsPath, configuredPath);
-        }
-        return configuredPath;
-    }
-
-    // Check relative to extension installation path
-    // In development: extension is at {project}/vscode-extension, binary at {project}/build/dynlex
-    // In production: extension is installed, binary should be bundled or in PATH
-    const devPath = path.join(extensionPath, '..', 'build', 'dynlex');
-    if (fs.existsSync(devPath)) {
-        return devPath;
-    }
-
-    // Check for bundled binary (production)
-    const bundledPath = path.join(extensionPath, 'bin', 'dynlex');
-    if (fs.existsSync(bundledPath)) {
-        return bundledPath;
-    }
-
-    // Fall back to assuming it's in PATH
-    return 'dynlex';
+function reportCompilerResolutionError(error: unknown) {
+    logError(`Failed to locate the DynLex compiler: ${error}`);
+    void vscode.window.showErrorMessage('Could not locate DynLex. See the DynLex Language Server output.');
 }
 
 function getServerPort(): number {
@@ -333,12 +334,24 @@ async function waitForPort(port: number, hosts: string[], timeoutMs: number = 30
     return undefined;
 }
 
-async function startLanguageServer(context: vscode.ExtensionContext) {
+function startLanguageServer(
+    context: vscode.ExtensionContext,
+    compilerSetup: ReturnType<typeof createCompilerSetup>,
+): Promise<void> {
     if (client || isShuttingDown) {
-        return;
+        return Promise.resolve();
     }
+    return startingServer ??= launchLanguageServer(context, compilerSetup).finally(() => {
+        startingServer = undefined;
+    });
+}
 
+async function launchLanguageServer(
+    context: vscode.ExtensionContext,
+    compilerSetup: ReturnType<typeof createCompilerSetup>,
+) {
     let serverOptions: ServerOptions;
+    let executable: string | undefined;
 
     if (useExternalServer()) {
         const port = getServerPort();
@@ -353,13 +366,21 @@ async function startLanguageServer(context: vscode.ExtensionContext) {
         log(`External server is ready`);
         serverOptions = createExternalServerOptions(port, readyHost);
     } else {
-        const serverPath = getServerPath();
+        try {
+            executable = await compilerSetup.resolve();
+        } catch (error) {
+            reportCompilerResolutionError(error);
+            return;
+        }
+        if (!executable || isShuttingDown) {
+            return;
+        }
         const extraFlags = getServerFlags();
         const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
-        log(`Server path resolved to: ${serverPath}`);
-        log(`Starting managed language server over stdio: ${serverPath} --stdio ${extraFlags.join(' ')}`.trim());
-        serverOptions = buildManagedServerOptions(serverPath, extraFlags, cwd);
+        log(`Server path resolved to: ${executable}`);
+        log(`Starting managed language server over stdio: ${executable} --stdio ${extraFlags.join(' ')}`.trim());
+        serverOptions = buildManagedServerOptions(executable, extraFlags, cwd);
     }
 
     const clientOptions: LanguageClientOptions = {
@@ -377,6 +398,7 @@ async function startLanguageServer(context: vscode.ExtensionContext) {
         clientOptions
     );
     client = startingClient;
+    clientCompiler = executable;
 
     try {
         await startingClient.start();
@@ -387,6 +409,7 @@ async function startLanguageServer(context: vscode.ExtensionContext) {
     } catch (err) {
         if (client === startingClient) {
             client = undefined;
+            clientCompiler = undefined;
         }
         logError(`Failed to start language client: ${err}`);
         vscode.window.showErrorMessage(`Failed to start DynLex language server: ${err}`);
@@ -466,6 +489,7 @@ async function stopLanguageServer(): Promise<void> {
     if (client) {
         const stoppingClient = client;
         client = undefined;
+        clientCompiler = undefined;
         try {
             await stoppingClient.stop();
             log('Language client stopped');

@@ -261,7 +261,10 @@ Create and push a release tag with the next version for the current week:
 
 Windows MSI stores the year as an offset from 2000 (`26.45.1` for public version
 `2026.45.1`) because its first version field is limited to 255. The compiler and
-all source package metadata retain the full public version.
+all source package metadata retain the full public version. The MSI registers
+the installed executable and adds its bin directory to the system PATH.
+The release also carries relocatable archives for the editor extension’s
+per-user installation on Windows, macOS and Linux.
 
 ## ASan Leak Check (With Third-Party Suppressions)
 

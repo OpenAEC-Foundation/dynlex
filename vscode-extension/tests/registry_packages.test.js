@@ -98,10 +98,12 @@ test('a staged VSIX bundles the shared library manager and contributes its comma
         ], { encoding: 'utf8', timeout: 60000 });
         const filename = path.join(directory, `dynlex-language-${manifest.version}-vscode-marketplace.vsix`);
         const packaged = await readVSIXPackage(filename);
-        const command = 'dynlex.addLibrary';
-        assert(packaged.manifest.contributes.commands.some(entry => entry.command === command));
-        const files = await readZip(filename, name => name === 'extension/dist/extension.js');
-        assert(files.get('extension/dist/extension.js').includes(command));
+        const bundlePath = 'extension/dist/extension.js';
+        const files = await readZip(filename, name => name === bundlePath);
+        for (const command of ['dynlex.addLibrary', 'dynlex.installCompiler']) {
+            assert(packaged.manifest.contributes.commands.some(entry => entry.command === command));
+            assert(files.get(bundlePath).includes(command));
+        }
     } finally {
         await rm(directory, { recursive: true, force: true });
     }

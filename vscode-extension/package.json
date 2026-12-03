@@ -33,6 +33,10 @@
   "contributes": {
     "commands": [
       {
+        "command": "dynlex.installCompiler",
+        "title": "DynLex: Install DynLex"
+      },
+      {
         "command": "dynlex.restartServer",
         "title": "DynLex: Restart Language Server"
       },
@@ -297,7 +301,7 @@
         "dynlex.server.path": {
           "type": "string",
           "default": "",
-          "description": "Path to the dynlex executable. Leave empty to use the bundled executable or PATH."
+          "description": "Path to the DynLex executable. Leave empty to discover installed compilers."
         },
         "dynlex.server.flags": {
           "type": "string",

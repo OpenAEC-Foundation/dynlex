@@ -118,6 +118,13 @@ const manifest = { assets: [
       name: "dynlex-windows-x64.msi",
     },
     {
+      id: "windows-x64-tar",
+      platform: "windows",
+      architectures: ["x64"],
+      format: "tar.gz",
+      name: "dynlex-windows-x64.tar.gz",
+    },
+    {
       id: "windows-arm64-msi",
       platform: "windows",
       architectures: ["arm64"],
@@ -125,11 +132,25 @@ const manifest = { assets: [
       name: "dynlex-windows-arm64.msi",
     },
     {
+      id: "windows-arm64-tar",
+      platform: "windows",
+      architectures: ["arm64"],
+      format: "tar.gz",
+      name: "dynlex-windows-arm64.tar.gz",
+    },
+    {
       id: "macos-universal-pkg",
       platform: "macos",
       architectures: ["arm64", "x64"],
       format: "pkg",
       name: "dynlex-macos-universal.pkg",
+    },
+    {
+      id: "macos-universal-tar",
+      platform: "macos",
+      architectures: ["arm64", "x64"],
+      format: "tar.gz",
+      name: "dynlex-macos-universal.tar.gz",
     },
   ]
 };

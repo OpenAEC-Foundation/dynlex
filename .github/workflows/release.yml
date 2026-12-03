@@ -277,11 +277,23 @@ jobs:
         shell: pwsh
         run: ./scripts/verify-windows-signature.ps1 -Path "build/${{ steps.package.outputs.name }}"
 
+      - name: Archive the signed Windows payload
+        id: portable
+        shell: pwsh
+        run: |
+          $name = (bash ./scripts/release-asset.sh name "windows-${{ matrix.architecture }}-tar").Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Could not resolve the Windows portable asset name." }
+          & "$env:SystemRoot\System32\tar.exe" -czf "build/$name" -C windows-build .
+          if ($LASTEXITCODE -ne 0) { throw "Could not archive the signed Windows payload." }
+          "name=$name" >> $env:GITHUB_OUTPUT
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v7
         with:
           name: release-windows-${{ matrix.architecture }}
-          path: build/${{ steps.package.outputs.name }}
+          path: |
+            build/${{ steps.package.outputs.name }}
+            build/${{ steps.portable.outputs.name }}
           if-no-files-found: error
 
   build-macos:
@@ -520,7 +532,11 @@ jobs:
             "$RUNNER_TEMP/dynlex-unsigned.pkg" \
             "$PACKAGE_PATH"
           pkgutil --check-signature "$PACKAGE_PATH"
+          PORTABLE_NAME="$(./scripts/release-asset.sh name macos-universal-tar)"
+          PORTABLE_PATH="$PWD/build/$PORTABLE_NAME"
+          tar -czf "$PORTABLE_PATH" -C "$UNIVERSAL_ROOT/usr/local" .
           echo "package_path=$PACKAGE_PATH" >> "$GITHUB_OUTPUT"
+          echo "portable_path=$PORTABLE_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Notarize and staple PKG
         env:
@@ -570,7 +586,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-macos
-          path: ${{ steps.package.outputs.package_path }}
+          path: |
+            ${{ steps.package.outputs.package_path }}
+            ${{ steps.package.outputs.portable_path }}
           if-no-files-found: error
 
       - name: Remove Apple signing credentials
@@ -746,6 +764,19 @@ jobs:
         with:
           name: release-macos
           path: release-artifacts/macos
+
+      - name: Verify the relocated portable compiler
+        run: |
+          set -euo pipefail
+          NAME="$(./scripts/release-asset.sh name macos-universal-tar)"
+          PREFIX="$RUNNER_TEMP/DynLex portable"
+          mkdir "$PREFIX"
+          tar -xzf "release-artifacts/macos/$NAME" -C "$PREFIX" --no-same-owner
+          codesign --verify --strict "$PREFIX/bin/dynlex"
+          test "$("$PREFIX/bin/dynlex" --version)" = "$(cat metadata/VERSION)"
+          "$PREFIX/bin/dynlex" tests/required/simple/main.dl -o "$RUNNER_TEMP/dynlex-portable-smoke"
+          "$RUNNER_TEMP/dynlex-portable-smoke" > "$RUNNER_TEMP/dynlex-portable-smoke.txt"
+          diff -u tests/required/simple/expected.txt "$RUNNER_TEMP/dynlex-portable-smoke.txt"
 
       - name: Install PKG and validate
         run: |
