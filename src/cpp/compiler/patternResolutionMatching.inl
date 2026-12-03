@@ -388,6 +388,7 @@ static bool resolveReferences(
 #include "patternPrecedenceMatching.inl"
 #include "patternResolutionCachedBodies.inl"
 #include "patternResolutionClassificationInvalidation.inl"
+#include "patternResolutionOnDemand.inl"
 
 // step 3: loop over code, resolve patterns and build up a pattern tree until all patterns are resolved
 bool resolvePatterns(ParseContext &context) {
@@ -456,12 +457,15 @@ bool resolvePatterns(ParseContext &context) {
 	SkippedCachedBodies skippedCachedBodies;
 	skipCachedBodyReferences(context, bodyReferences, skippedCachedBodies, definitionReferences);
 	std::list<PatternReference *> deferredBodyReferences;
+	std::unordered_set<PatternReference *> declarationIndependent;
 	for (auto reference = bodyReferences.begin(); reference != bodyReferences.end();) {
 		if (!bodyReferenceCanWaitForDefinitions(*reference)) {
 			++reference;
 			continue;
 		}
 		auto delayed = reference++;
+		if (context.options.bodyCheckMode != BodyCheckMode::All)
+			declarationIndependent.insert(*delayed);
 		TRACE_RESOLUTION("defer " + referenceTraceId(*delayed));
 		deferredBodyReferences.splice(deferredBodyReferences.end(), bodyReferences, delayed);
 	}
@@ -833,25 +837,17 @@ bool resolvePatterns(ParseContext &context) {
 					));
 				}
 			}
-			auto emitReferenceDiagnostic = [&](PatternReference *reference) {
-				Diagnostic diagnostic =
-					reference->purpose == PatternReference::Purpose::TypeConstraint
-						? unknownTypeConstraintDiagnostic(context, reference->range(), reference->range().subString)
-						: Diagnostic(context, Diagnostic::Level::Error, "unresolved pattern", reference->range());
-				appendUnusedLiteralParameterNotes(context, reference, diagnostic);
-				context.diagnostics.push_back(std::move(diagnostic));
-			};
 			std::vector<PatternReference *> unresolvedBody(bodyReferences.begin(), bodyReferences.end());
 			for (PatternReference *reference : failedBodyWorklist.blockedReferences())
 				if (failedBodyWorklist.isWaiting(reference))
 					unresolvedBody.push_back(reference);
 			orderSourceReferences(unresolvedBody);
 			for (PatternReference *reference : unresolvedBody)
-				emitReferenceDiagnostic(reference);
+				emitUnresolvedPatternReference(context, reference);
 			std::vector<PatternReference *> unresolvedGlobals(globalReferences.begin(), globalReferences.end());
 			orderSourceReferences(unresolvedGlobals);
 			for (PatternReference *reference : unresolvedGlobals) {
-				emitReferenceDiagnostic(reference);
+				emitUnresolvedPatternReference(context, reference);
 			}
 		};
 
@@ -860,24 +856,32 @@ bool resolvePatterns(ParseContext &context) {
 			emitUnresolvedPatternDiagnostics();
 			return false;
 		}
-		replayCachedBodies(context, deferredBodyReferences, skippedCachedBodies);
+		replayCachedBodies(context, deferredBodyReferences, skippedCachedBodies, declarationIndependent);
 		if (context.prepareDeferredMatcherReplay && context.patternPrecedenceRevision == 0)
 			context.prepareDeferredMatcherReplay(deferredBodyReferences);
 		{
 			auto bodyStart = ResolutionClock::now();
 			restoreDeferredBodyReferences(context, deferredBodyReferences);
+			deferOrdinaryBodyMatches(context, deferredBodyReferences, declarationIndependent);
 			context.resolutionBodyMilliseconds += resolutionMilliseconds(bodyStart);
 		}
-		for (int iteration = 0; iteration < context.options.maxResolutionIterations && !deferredBodyReferences.empty();
-			 iteration++) {
-			auto bodyStart = ResolutionClock::now();
-			bool resolved = resolveReferences(
-				context, deferredBodyReferences, true, true, failedBodyMatchDependencies, &definitionToReferences,
-				"deferred-body"
-			);
-			context.resolutionBodyMilliseconds += resolutionMilliseconds(bodyStart);
-			if (!resolved)
-				break;
+		auto resolveDeferred = [&]() {
+			for (int iteration = 0; iteration < context.options.maxResolutionIterations && !deferredBodyReferences.empty();
+				 iteration++) {
+				auto bodyStart = ResolutionClock::now();
+				bool resolved = resolveReferences(
+					context, deferredBodyReferences, true, true, failedBodyMatchDependencies, &definitionToReferences,
+					"deferred-body"
+				);
+				context.resolutionBodyMilliseconds += resolutionMilliseconds(bodyStart);
+				if (!resolved)
+					break;
+			}
+		};
+		resolveDeferred();
+		if (deferredBodyReferences.empty()) {
+			resumePendingDataBodies(context, deferredBodyReferences);
+			resolveDeferred();
 		}
 		if (!deferredBodyReferences.empty()) {
 			bodyReferences.splice(bodyReferences.end(), deferredBodyReferences);
@@ -976,10 +980,13 @@ bool resolvePatterns(ParseContext &context) {
 	}
 
 	emitExplicitDefinitionParameterAmbiguityWarnings(context);
-	// All patterns resolved — expand expressions and resolve variable references
+	for (const auto &[owner, references] : context.pendingBodyMatches)
+		context.bodyReferencesDeferredToInference += context.retainedSourceOwners.contains(owner)
+			? context.retainedSourceOwners.at(owner).referenceCount : references.size();
+	// Expand and bind completed bodies. Pending bodies do both on demand.
 	context.sourceSyntaxResolutionComplete = true;
 	for (CodeLine *line : context.codeLines) {
-		if (line->expression.materialized())
+		if (line->expression.materialized() && !context.hasPendingBodyMatches(line->section))
 			expandExpression(line->expression, line->section);
 	}
 	materializeVariableGroups(context);

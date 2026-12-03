@@ -440,7 +440,12 @@ def check_resolved_declaration_snapshot_reuse(root, build):
     assert shifted[1:] == build(False, entry=imported_main)[1:]
 
 
-def check_inactive_projection_refresh(root, build):
+def check_inactive_projection_refresh(root, compile_source):
+    # Compare eager matcher reuse with a cold build that resolves inactive
+    # bodies. The fast mode can omit that work from both builds.
+    def build(*args, flags=(), **kwargs):
+        return compile_source(*args, flags=(*flags, "--check=all"), **kwargs)
+
     check_literal_inactive_body(root, build)
     skipped = root / "inactive_resolution_skip.dl"
     skipped_source = ('to live:\n'
@@ -546,6 +551,8 @@ def check_inactive_edit_with_unrelated_warning(root, build):
     assert edited[0]["diagnostic_records_reused"] > 0, "unrelated warning was not carried forward"
     assert edited[1:] == build(False, entry=main)[1:], "inactive edit lost or changed an unrelated warning"
     helper.write_text('to unused: nonexistent call\n')
+    assert build(entry=main)[1:] == build(False, entry=main)[1:]
+    main.write_text(main.read_text() + 'unused\n')
     invalid = build(entry=main, success=False)
     assert invalid[1] == build(False, entry=main, success=False)[1], \
         "a new diagnostic in the edited body was hidden by cached warnings"
@@ -965,6 +972,7 @@ def check_precedence_match_key_replay(root, build):
               '    replacement: @intrinsic("multiply", left, right)\n'
               'to keep grouping: @intrinsic("discard", 1 plus 2 times 3)\n'
               'to unrelated: @intrinsic("discard", 4)\n'
+              'keep grouping\n'
               '@intrinsic("return", 0)\n')
     main.write_text(source)
     build(entry=main)

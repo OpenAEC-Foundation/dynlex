@@ -18,10 +18,14 @@ context.prepareSourceOutlines = [&]() {
 		const std::vector<IncrementalMatcherCache::ReferenceMatchKeys> *references = nullptr;
 		if (eligible) {
 			const Json &matcher = prior->at("matcher_projection");
+			const Json &outlines = matcher.at("on_demand_outlines");
+			bool deferSource = context.options.bodyCheckMode != BodyCheckMode::All && outlines.contains(path) &&
+							   matcherCache.contains(outlines.at(path).get_ref<const std::string &>());
+			bool hasMatches = matcher.at("body_units").contains(path) && matcher.at("final_body_units").contains(path) &&
+							  matcherCache.contains(matcher.at("body_units").at(path).get_ref<const std::string &>()) &&
+							  matcherCache.contains(matcher.at("final_body_units").at(path).get_ref<const std::string &>());
 			eligible = matcher.at("bodies").contains(path) && matcher.at("bodies").at(path) == bodies.at(path) &&
-					   matcher.at("body_units").contains(path) && matcher.at("final_body_units").contains(path) &&
-					   matcherCache.contains(matcher.at("body_units").at(path).get_ref<const std::string &>()) &&
-					   matcherCache.contains(matcher.at("final_body_units").at(path).get_ref<const std::string &>());
+					   (deferSource || hasMatches);
 			const Json &diagnostics = frontendState->at("frontend_diagnostic_units");
 			eligible &= diagnostics.empty() || !diagnostics.contains(digest(sectionIdentity(*owner).dump()));
 			if (eligible) {

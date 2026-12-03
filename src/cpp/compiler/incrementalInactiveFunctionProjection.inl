@@ -15,14 +15,16 @@ std::optional<Json> refreshInactiveFunctionProjection(
 		if (section->type == SectionType::Function && !section->patternDefinitions.empty() &&
 			!containsNestedDefinition(*section))
 			selected[path] = sectionIdentity(*section);
-		if (reusableCodegenSection(*section))
-			reusable.insert(path);
+		if (reusableCodegenSection(*section)) {
+			bool settled = !context.hasPendingBodyMatches(section);
+			if (prior.at("matches").contains(path) != settled)
+				return std::nullopt;
+			if (settled)
+				reusable.insert(path);
+		}
 	}
 	if (selected != prior.at("inactive") || reusable.size() != prior.at("matches").size())
 		return std::nullopt;
-	for (const std::string &path : reusable)
-		if (!prior.at("matches").contains(path))
-			return std::nullopt;
 	Json bodies = definitionBodyDigests(context, sections);
 	const Json &oldBodies = prior.at("bodies");
 	if (bodies.size() != oldBodies.size())

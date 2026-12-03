@@ -21,6 +21,7 @@ std::optional<Json> refreshTopLevelExecutionProjection(
 	Json selected = Json::object();
 	std::unordered_set<const Section *> selectedSections;
 	std::unordered_set<const Section *> reusable;
+	size_t matched = 0;
 	for (const auto &[path, section] : sections) {
 		if (section->type == SectionType::Function && !section->patternDefinitions.empty() &&
 			!containsNestedDefinition(*section)) {
@@ -28,12 +29,14 @@ std::optional<Json> refreshTopLevelExecutionProjection(
 			selectedSections.insert(section);
 		}
 		if (reusableCodegenSection(*section)) {
-			if (!prior.at("matches").contains(path) || !prior.at("match_entries").contains(path))
+			bool settled = !context.hasPendingBodyMatches(section);
+			if (prior.at("matches").contains(path) != settled || prior.at("match_entries").contains(path) != settled)
 				return std::nullopt;
+			matched += settled;
 			reusable.insert(section);
 		}
 	}
-	if (selected != prior.at("inactive") || reusable.size() != prior.at("matches").size())
+	if (selected != prior.at("inactive") || matched != prior.at("matches").size())
 		return std::nullopt;
 	Json nonexecution =
 		sourceProjection(context, observations, reusable, true, true, true, &prior.at("ambient_nonexecution_sources"), work);

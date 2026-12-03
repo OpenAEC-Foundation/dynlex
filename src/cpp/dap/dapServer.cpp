@@ -1,4 +1,5 @@
 #include "dapServer.h"
+#include "../compiler/bodyCheckMode.h"
 #include "../lsp/stdioTransport.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
@@ -209,13 +210,23 @@ void DapServer::handleLaunch(int reqSeq, const Json &args) {
 		return;
 	}
 
+	std::string_view checkMode = bodyCheckModeName(BodyCheckMode::Needed);
+	if (auto option = args.find("check"); option != args.end()) {
+		const auto *value = option->get_ptr<const std::string *>();
+		if (!value || !parseBodyCheckMode(*value)) {
+			sendErrorResponse(reqSeq, "launch", "Invalid 'check' setting. Expected needed, project, or all.");
+			return;
+		}
+		checkMode = *value;
+	}
+
 	// Resolve to absolute path
 	program = std::filesystem::absolute(program).string();
 
 	// Compile the .dl file
 	compiledBinary = program + ".debug_bin";
 	std::string compileErrors;
-	if (!compileDlFile(program, compiledBinary, compileErrors)) {
+	if (!compileDlFile(program, compiledBinary, checkMode, compileErrors)) {
 		std::string msg = "Compilation failed";
 		if (!compileErrors.empty()) {
 			msg += ":\n" + compileErrors;
@@ -510,7 +521,9 @@ void DapServer::handleGdbRecord(const MiRecord &record) {
 
 // --- Helpers ---
 
-bool DapServer::compileDlFile(const std::string &dlFile, const std::string &outputPath, std::string &errorOutput) {
+bool DapServer::compileDlFile(
+	const std::string &dlFile, const std::string &outputPath, std::string_view checkMode, std::string &errorOutput
+) {
 	std::string selfPath = findSelfPath();
 	if (selfPath.empty()) {
 		log("Failed to find self executable path");
@@ -531,7 +544,8 @@ bool DapServer::compileDlFile(const std::string &dlFile, const std::string &outp
 	}
 
 	const std::string outputArg = "-o" + outputPath;
-	std::vector<llvm::StringRef> commandArgs = {selfPath, dlFile, "-g", "-O0", outputArg};
+	const std::string checkArg = "--check=" + std::string(checkMode);
+	std::vector<llvm::StringRef> commandArgs = {selfPath, dlFile, "-g", "-O0", checkArg, outputArg};
 	std::vector<std::optional<llvm::StringRef>> redirects = {
 		std::nullopt,
 		llvm::StringRef(stdoutPath),

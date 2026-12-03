@@ -15,7 +15,12 @@ def constraint_graph(result):
     return read_payload(entry.parent / f"payload-{key}.entry")
 
 
-def check_constraint_graph(root, build):
+def check_constraint_graph(root, compile_source):
+    # This fixture requires matches for two unused functions so it can compare
+    # their dependency facts after the declaration constraint fails.
+    def build(*args, **kwargs):
+        return compile_source(*args, **kwargs, flags=["--check=all"])
+
     main = root / "deferred_constraint_graph.dl"
     source = ('integer means: @intrinsic("type", "int")\n'
               'broken type means: 0\n'

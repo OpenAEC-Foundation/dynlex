@@ -5,10 +5,16 @@ from test_incremental_transitive_overloads import check_transitive_flex_overload
 from test_incremental_declared_constraint_sources import check_declared_constraint_sources
 
 
-def check_body_resolution_demand(root, build):
-    check_declared_constraint_sources(root, build)
-    check_transitive_flex_overload(root, build)
-    check_unresolved_diagnostic_order(root, build)
+def check_body_resolution_demand(root, compile_source):
+    check_declared_constraint_sources(root, compile_source)
+    check_transitive_flex_overload(root, compile_source)
+    check_unresolved_diagnostic_order(root, compile_source)
+
+    # These probes exercise replay of complete match products for bodies
+    # already resolved by the exhaustive source check.
+    def build(*args, flags=(), **kwargs):
+        return compile_source(*args, flags=(*flags, "--check=all"), **kwargs)
+
     check_negative_body_dependency(root, build)
     check_section_header_body_demand(root, build)
     check_reactivated_local_variables(root, build)

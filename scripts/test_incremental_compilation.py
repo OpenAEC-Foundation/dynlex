@@ -409,9 +409,13 @@ with tempfile.TemporaryDirectory(prefix="dynlex-incremental-test-") as temporary
     inline_unused_edit = build()
     assert inline_unused_edit[0]["type_inference_reused"], "inline unused body edit repeated type inference"
     assert inline_unused_edit[1:] == build(False)[1:], "inline unused body edit differs from clean build"
+    main.write_text(unused_source)
+    build(flags=("--check=all",))
     main.write_text(unused_source.replace('@intrinsic("discard", 1)', 'unresolved function call'))
-    invalid_unused = build(success=False)
-    assert invalid_unused[1] == build(False, success=False)[1], "unused body edit hid a resolution error"
+    assert build()[1:] == build(False)[1:], "an unused body changed the fast build"
+    invalid_unused = build(flags=("--check=all",), success=False)
+    assert invalid_unused[1] == build(False, flags=("--check=all",), success=False)[1], \
+        "cached full check changed an unused body's diagnostic"
     check_inactive_projection_refresh(root, build)
     check_inactive_edit_with_unrelated_warning(root, build)
     check_frontend_warning_inference_reuse(root, build)

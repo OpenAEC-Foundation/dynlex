@@ -16,6 +16,7 @@ struct BodyResolutionUnit {
 	std::vector<CodeLine *> lines;
 	std::vector<const lsp::SourceFile *> referenceSources;
 	std::vector<std::vector<PatternElement>> referenceTokens;
+	bool finalOnly = false;
 };
 
 void prepareDeferredMatchReplay(
@@ -92,9 +93,10 @@ void prepareDeferredMatchReplay(
 		unit.path = path;
 		unit.referenceCount = owner.referenceCount;
 		unit.lines = owner.lines;
-		bool restoreUnit = section->parent == context.mainSection &&
-						   (diagnosticUnits.empty() || !diagnosticUnits.contains(digest(sectionIdentity(*section).dump()))) &&
-						   prior.at("body_units").contains(path);
+		unit.finalOnly = !prior.at("body_units").contains(path);
+		const Json &bodyResults = prior.at(unit.finalOnly ? "final_body_units" : "body_units");
+		bool restoreUnit = section->parent == context.mainSection && bodyResults.contains(path) &&
+						   (diagnosticUnits.empty() || !diagnosticUnits.contains(digest(sectionIdentity(*section).dump())));
 		size_t deferredIndex = 0;
 		for (size_t index = 0; index < references.size(); index++) {
 			PatternReference *reference = references[index];
@@ -115,7 +117,7 @@ void prepareDeferredMatchReplay(
 		}
 		if (restoreUnit && (!unit.deferredIndices.empty() || context.retainedSourceOwners.contains(section))) {
 			unit.references = references;
-			unit.key = prior.at("body_units").at(path).get<std::string>();
+			unit.key = bodyResults.at(path).get<std::string>();
 			bodyUnits.push_back(std::move(unit));
 		}
 	}

@@ -91,6 +91,14 @@ bool ensureSectionInstantiationInferred(
 		return false;
 	}
 
+	if (!parseContext.matchBodyOnDemand(section)) {
+		const Diagnostic &diagnostic = parseContext.failedBodyMatches.at(section).front();
+		if (callerContext)
+			callerContext->fail(diagnostic, 2, false);
+		else
+			parseContext.addDiagnostic(diagnostic);
+		return false;
+	}
 	ScopedSectionLocalVariableState calleeVariableState(parseContext, section);
 	InferenceContext context(parseContext, callerContext && callerContext->trial);
 	struct RetainTrialProducts {

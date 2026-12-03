@@ -231,13 +231,27 @@ parent replay that prefix ahead of a longer match which has not been explored ye
 Publication resumes the canonical parent group, including parents joined since
 the action was queued; it is not another memoized matching state.
 
-Pattern resolution commits explicit validity boundaries. Definitions and all
-references inside their bodies become valid together before top-level references
-are attempted. Top-level references become valid at the next boundary, followed
-by the precedence graph. Expression expansion and variable binding complete the
-full resolved-pattern stage. Language tooling may consume only data guaranteed by
-the latest completed boundary; failed later work does not make its partial state
-observable.
+Pattern resolution commits explicit validity boundaries. Definitions and the body
+references that determine their signatures become valid before top-level
+references are attempted. Top-level references become valid at the next boundary,
+followed by the precedence graph. Expression expansion and variable binding
+complete syntax resolution for the matched bodies. Language tooling resolves all
+source bodies and consumes only data guaranteed by the latest completed boundary.
+
+Executable builds default to `--check=needed`, which can defer remaining
+expressions in independent ordinary functions until inference first needs the
+function. `--check=project` limits this to functions whose definitions and
+bodies are wholly in the standard library or an installed dependency.
+The entry file always counts as project source. `--check=all` uses eager
+pattern checking throughout the import graph. The selected policy is part of
+the incremental cache identity. When inference first needs a deferred function, it
+matches the body with settled precedence, expands its expressions, binds local
+variables and checks captures before inferring types. Headers and bodies needed
+for declarations, global binding, declared type constraints, or data and
+receiver sections are resolved by the frontend. Incremental builds publish
+matcher and binding products only after the deferred work has completed.
+`body_references_deferred_to_inference` and
+`body_references_matched_on_demand` measure the scope of this work.
 
 Named data-body fields become section patterns whose visibility is limited to their
 owning section calls. A declared data name is indexed before expression expansion, so

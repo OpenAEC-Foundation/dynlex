@@ -136,6 +136,16 @@ ResolvedReferenceMatches resolvedReferenceMatches(
 	return {matcherCache.recordMatchIdentities(identities), matcherCache.recordReferenceKeys(references)};
 }
 
+ResolvedReferenceMatches resolvedProjectionMatches(
+	const std::vector<PatternReference *> &references, const std::map<const Section *, std::string> &paths,
+	IncrementalMatcherCache &matcherCache, const std::string &path, const Json *prior, size_t *reused
+) {
+	const Json *entries = prior && prior->at("match_entries").contains(path) ? &prior->at("match_entries").at(path) : nullptr;
+	return resolvedReferenceMatches(
+		references, paths, matcherCache, entries, entries ? &prior->at("matches").at(path) : nullptr, reused
+	);
+}
+
 bool compatibleFunctionProjection(const Json &prior, const Json &current) {
 	if (current.at("declarations") == prior.at("declarations") &&
 		sourceProjectionsEqual(current.at("sources"), prior.at("sources")) && current.at("inactive") == prior.at("inactive"))
@@ -162,7 +172,8 @@ savedReferenceKeys(const Json &projection, IncrementalMatcherCache &matcherCache
 	const Json &overrides = projection.at("matcher_projection").at("match_overrides");
 	if (overrides.contains(path))
 		return matcherCache.restoreReferenceKeys(overrides.at(path).get_ref<const std::string &>());
-	if (!projection.at("match_entries").contains(path))
-		return nullptr;
-	return matcherCache.restoreReferenceKeys(projection.at("match_entries").at(path).get_ref<const std::string &>());
+	if (projection.at("match_entries").contains(path))
+		return matcherCache.restoreReferenceKeys(projection.at("match_entries").at(path).get_ref<const std::string &>());
+	const Json &outlines = projection.at("matcher_projection").at("on_demand_outlines");
+	return outlines.contains(path) ? matcherCache.restoreReferenceKeys(outlines.at(path).get_ref<const std::string &>()) : nullptr;
 }

@@ -3,11 +3,14 @@
 #include "parseContext.h"
 #include <optional>
 #include <string>
+#include <string_view>
 
 struct PackageImport {
 	std::string path;
 	std::string root;
 };
+
+bool isInstalledPackageSource(std::string_view canonicalPath);
 
 // A handled import must not continue through the filesystem search paths.
 bool resolvePackageImport(

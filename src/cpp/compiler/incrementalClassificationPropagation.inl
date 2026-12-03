@@ -13,6 +13,12 @@ bool IncrementalClassification::canReuse(Unit &unit) {
 	}
 	const Json &projection = previous->at("all_function_projection");
 	const Json &matcher = projection.at("matcher_projection");
+	const Json &outlines = matcher.at("on_demand_outlines");
+	if (context.options.bodyCheckMode != BodyCheckMode::All && outlines.contains(unit.path)) {
+		const auto *references = cache.restoreReferenceKeys(outlines.at(unit.path).get_ref<const std::string &>());
+		// These bodies never contributed evidence to parameter classification.
+		return references && references->size() == unit.referenceCount;
+	}
 	if (!matcher.at("body_units").contains(unit.path) ||
 		!cache.contains(matcher.at("body_units").at(unit.path).get_ref<const std::string &>()))
 		return false;

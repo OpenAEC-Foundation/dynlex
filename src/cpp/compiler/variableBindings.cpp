@@ -5,6 +5,7 @@
 #include <chrono>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 static std::pair<int, int> variableReferenceSourcePosition(const VariableReference *reference) {
@@ -173,8 +174,23 @@ void materializeVariableGroups(ParseContext &context, Section *selectedDomain) {
 	auto *hooks = context.variableBindingHooks;
 	VariableBindingHooks::References selected;
 	if (selectedDomain) {
-		requireCompilerInvariant(hooks && context.sourceSyntaxResolutionComplete, "binding domain requested before resolution");
-		selected = hooks->selectDomain(selectedDomain);
+		requireCompilerInvariant(context.sourceSyntaxResolutionComplete, "binding domain requested before resolution");
+		if (hooks) {
+			selected = hooks->selectDomain(selectedDomain);
+		} else {
+			std::unordered_set<std::string_view> names;
+			selectedDomain->forEachExecutionSection([&](Section *scope) {
+				for (const auto &[name, references] : scope->variableReferences)
+					names.insert(name);
+				return true;
+			});
+			for (std::string_view name : names)
+				if (auto found = context.unresolvedVariableReferences.find(std::string(name));
+					found != context.unresolvedVariableReferences.end())
+					for (VariableReference *reference : found->second)
+						if (variableBindingDomain(context, *reference) == selectedDomain)
+							selected[found->first].push_back(reference);
+		}
 	}
 	std::vector<std::string> names;
 	if (selectedDomain) {
@@ -198,7 +214,8 @@ void materializeVariableGroups(ParseContext &context, Section *selectedDomain) {
 			for (VariableReference *reference : available) {
 				if (hooks)
 					hooks->work.referenceVisits++;
-				if (!context.deferredBodyResolution || !context.deferredBodyResolution(reference->range.section()))
+				if (!context.hasPendingBodyMatches(reference->range.section()) &&
+					(!context.deferredBodyResolution || !context.deferredBodyResolution(reference->range.section())))
 					references.push_back(reference);
 			}
 		};

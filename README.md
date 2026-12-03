@@ -191,6 +191,18 @@ output. Select `-O0` for unoptimized code or `-O3` for additional optimization;
 the last optimization flag wins. `-O2` does not enable fast math.
 For source-level debugging, use `-g -O0`; `-g` alone retains the default `-O2`.
 
+Use `--check` to choose which function bodies to check for pattern errors.
+
+| Option | Checks |
+| --- | --- |
+| `--check=needed` (default) | Bodies needed to resolve declarations or compile the program. |
+| `--check=project` | Also checks unused bodies in the entry file and its source imports outside the standard library and installed packages. |
+| `--check=all` | Checks unused bodies in every imported file, including the standard library and installed packages. |
+
+All modes load imports and resolve declarations. Errors that require concrete argument
+types are checked during type inference for the calls being compiled. In VS Code, set
+`"check": "project"` or `"check": "all"` in your DynLex launch configuration.
+
 Native executable, object, LLVM text and WebAssembly builds automatically reuse results from previous invocations.
 To inspect the cache location and compilation work:
 

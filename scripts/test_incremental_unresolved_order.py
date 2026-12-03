@@ -9,15 +9,16 @@ def check_unresolved_diagnostic_order(root, build):
               'to spare: report "spare"\n'
               'to idle: report "idle"\n'
               'spare\n')
-    main.write_text(source)
-    build(entry=main)
     changed = source.replace('to report', 'to renamed').replace('report "idle"', 'report "changed"')
-    main.write_text(changed)
-    cached = build(entry=main, success=False)
-    fresh = build(False, entry=main, success=False)
-    assert cached[1:] == fresh[1:], \
-        "cached body reactivation changed unresolved diagnostic order"
-    lines = [int(value) for value in re.findall(r"\.dl:(\d+):", cached[1])]
-    assert len(lines) == 3 and lines == sorted(lines)
-    main.write_text(source)
-    assert build(entry=main)[1:] == build(False, entry=main)[1:]
+    for mode, expected_lines in (("all", [2, 3, 4]), ("needed", [2])):
+        args = {"entry": main, "flags": [f"--check={mode}"]}
+        main.write_text(source)
+        build(**args)
+        main.write_text(changed)
+        cached = build(**args, success=False)
+        fresh = build(False, **args, success=False)
+        assert cached[1:] == fresh[1:], "cached body reactivation changed unresolved diagnostics"
+        lines = [int(value) for value in re.findall(r"\.dl:(\d+):", cached[1])]
+        assert lines == expected_lines
+        main.write_text(source)
+        assert build(**args)[1:] == build(False, **args)[1:]

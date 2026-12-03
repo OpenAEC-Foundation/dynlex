@@ -7,6 +7,7 @@ class IncrementalBodyDemand {
 	MatcherPathSnapshots &paths;
 	InitialParameterCounts &counts;
 	std::unordered_map<const Section *, BodyResolutionUnit> pending;
+	std::vector<BodyResolutionUnit> finalCandidates;
 	std::array<std::unordered_map<const CodeLine *, std::vector<PatternDefinition *>>, 2> headers;
 	std::optional<MatcherTreeChanges> finalChanges;
 	bool checked = false, stableRules = false;
@@ -97,6 +98,20 @@ class IncrementalBodyDemand {
 		return true;
 	}
 
+	void restoreReference(PatternReference *reference, IncrementalMatcherCache::BodyResolution &saved) {
+		ParseContext::RestoredBodyReference result{reference, {}, {}};
+		if (saved.variable) {
+			reference->incrementalMatcherKey = saved.matchKey;
+			reference->prevalidatedMatcherKey.clear();
+			if (!saved.matchKey.empty())
+				cache.retain(saved.matchKey);
+			result.variable = std::move(saved.variable);
+		} else {
+			result.match.reset(cache.restoreBodyMatch(*reference, saved.matchKey));
+		}
+		context.restoreBodyReference(std::move(result));
+	}
+
   public:
 	IncrementalBodyDemand(
 		ParseContext &context, IncrementalMatcherCache &cache, const Json *previous, MatcherPathSnapshots &paths,
@@ -170,6 +185,12 @@ class IncrementalBodyDemand {
 	std::vector<ParseContext::RestoredBodyReference>
 	restore(std::vector<BodyResolutionUnit> &units, std::string_view tree, std::list<PatternReference *> &references) {
 		std::erase_if(units, [&](BodyResolutionUnit &unit) {
+			if (unit.finalOnly) {
+				if (context.retainedSourceOwners.contains(unit.section))
+					context.pendingBodyMatches.try_emplace(unit.section);
+				finalCandidates.push_back(std::move(unit));
+				return true;
+			}
 			if (select(unit, tree))
 				return true;
 			if (context.retainedSourceOwners.contains(unit.section)) {
@@ -182,6 +203,54 @@ class IncrementalBodyDemand {
 		});
 		return restoreBodyResolutionUnits(context, cache, units);
 	}
+	// A body first matched on demand has a settled result and no initial
+	// search to replay. Admit it only against the final matching environment.
+	bool restoreFinalBodies() {
+		if (finalCandidates.empty() || context.pendingBodyMatches.empty() ||
+			prior->at("precedence_signature") != cache.precedenceSignature())
+			return true;
+		auto changes = paths.compare(
+			prior->at("final_matcher_tree").get_ref<const std::string &>(), matcherTreeSignature(context)
+		);
+		for (auto &unit : finalCandidates) {
+			auto pendingBody = context.pendingBodyMatches.find(unit.section);
+			if (pendingBody == context.pendingBodyMatches.end() ||
+				(changes && changes->mayAffect(
+								*unit.section, &prior->at("matcher_projection").at("numeric_spellings").at(unit.path))) ||
+				!cache.retainBodyResolutionDependencies(unit.key))
+				continue;
+			if (context.retainedSourceOwners.contains(unit.section)) {
+				context.pendingBodyMatches.erase(pendingBody);
+				context.bodyResolutionUnitsDeferred++;
+				context.bodyResolutionUnitsReused++;
+				pending.emplace(unit.section, std::move(unit));
+				continue;
+			}
+			auto decoded = cache.restoreBodyResolution(unit.key);
+			requireCompilerInvariant(decoded && decoded->size() == unit.references.size(), "settled body lost its match product");
+			std::unordered_map<const PatternReference *, size_t> indices;
+			for (size_t index = 0; index < unit.references.size(); index++)
+				indices.emplace(unit.references[index], index);
+			for (PatternReference *reference : pendingBody->second) {
+				size_t index = indices.at(reference);
+				auto &saved = decoded->at(index);
+				requireCompilerInvariant(saved.referenceIndex == index, "settled body reference order changed");
+				restoreReference(reference, saved);
+			}
+			context.cachedBodyResolutionReferencesSkipped += pendingBody->second.size();
+			context.bodyResolutionUnitsReused++;
+			pendingBody->second.clear();
+			if (!context.matchBodyOnDemand(unit.section))
+				return false;
+		}
+		return true;
+	}
+
+	bool hasValidatedFinalBody(const Section *scope) const {
+		auto body = pending.find(scope);
+		return body != pending.end() && body->second.finalOnly;
+	}
+
 	void demand(Section *scope) {
 		const Section *selected = owner(scope);
 		if (!selected)
@@ -203,17 +272,7 @@ class IncrementalBodyDemand {
 		for (size_t index = 0; index < unit.references.size(); index++) {
 			auto &saved = records->at(index);
 			PatternReference *reference = unit.references[index];
-			ParseContext::RestoredBodyReference result{reference, {}, {}};
-			if (saved.variable) {
-				reference->incrementalMatcherKey = saved.matchKey;
-				reference->prevalidatedMatcherKey.clear();
-				if (!saved.matchKey.empty())
-					cache.retain(saved.matchKey);
-				result.variable = std::move(saved.variable);
-			} else {
-				result.match.reset(cache.restoreBodyMatch(*reference, saved.matchKey));
-			}
-			context.restoreBodyReference(std::move(result));
+			restoreReference(reference, saved);
 		}
 		if (context.sourceSyntaxResolutionComplete) {
 			materializeVariableGroups(context, unit.section);

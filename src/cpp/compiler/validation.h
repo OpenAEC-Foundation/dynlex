@@ -23,5 +23,6 @@ struct ValidationHooks {
 	ValidationWork *work{};
 };
 
+bool validateFunctionCaptures(ParseContext &context, Section *function, const ValidationHooks &hooks = {});
 bool validate(ParseContext &context, const ValidationHooks &hooks);
 bool compileBeforeTypeInference(const std::string &path, ParseContext &context, const std::function<bool()> &validation);

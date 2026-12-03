@@ -483,6 +483,7 @@ int compileAndEmit(WebOutputKind outputKind, ParseContext::ShaderStage shaderSta
 	context.options.emitSPIRV = outputKind == WebOutputKind::ShaderSpirv;
 	context.options.shaderStage = shaderStage;
 	context.options.traceExecution = traceExecution;
+	context.options.bodyCheckMode = BodyCheckMode::Needed;
 	auto memoryFileSystem = std::make_unique<lsp::MemoryFileSystem>(std::make_unique<lsp::LocalFileSystem>());
 	if (state.mainSource)
 		memoryFileSystem->setFile(state.entryPath, *state.mainSource);

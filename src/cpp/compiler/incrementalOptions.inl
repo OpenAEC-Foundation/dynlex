@@ -26,6 +26,7 @@ Json optionIdentity(const ParseContext::Options &options) {
 		{"explicit_target", options.hasExplicitTargetConfiguration},
 		{"debug", options.emitDebugInfo},
 		{"trace", options.traceExecution},
+		{"body_check", bodyCheckModeName(options.bodyCheckMode)},
 		{"resolution_limit", options.maxResolutionIterations},
 		{"host_cpu", llvm::sys::getHostCPUName().str()},
 		{"host_features", sortedFeatures}

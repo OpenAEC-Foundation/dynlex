@@ -12,6 +12,13 @@ class MatchedDependencyFacts {
 		const Section *owner = section;
 		while (owner->patternDefinitions.empty() && owner->parent && !hasCodegenSectionIdentity(*owner))
 			owner = owner->parent;
+		const std::string &path = paths.at(section);
+		if (context.hasPendingBodyMatches(owner)) {
+			// An owner with pending syntax has no reusable match identity.
+			// The graph still has a row for each source section.
+			current[path] = Json{{"input", nullptr}, {"dependencies", Json::array()}};
+			return current.at(path).at("dependencies");
+		}
 		auto [version, inserted] = versions.try_emplace(owner, nullptr);
 		if (inserted) {
 			const std::string &path = paths.at(owner);
@@ -35,7 +42,6 @@ class MatchedDependencyFacts {
 			}
 		}
 		const Json &input = version->second;
-		const std::string &path = paths.at(section);
 		if (!input.is_null() && previous.contains(path) && previous.at(path).at("input") == input) {
 			current[path] = std::move(previous.at(path));
 			statistics.matchedDependencyFactsReused++;

@@ -42,6 +42,7 @@ void printUsage(std::ostream &output) {
 		   << "  dynlex -- <source...>\n\n"
 		   << "Compiler options:\n"
 		   << "  --emit-llvm | --emit-object | --emit-wasm | --emit-spirv  --no-main\n"
+		   << "  --check=needed|project|all  (default: needed)\n"
 		   << "  --emit-completions line:column  --dump-purity  --dump-dependencies\n"
 		   << "  --shader-stage=vertex|fragment|compute  -O0|-O1|-O2|-O3|-Os|-Oz|-Ofast (default: -O2)\n"
 		   << "  -ffast-math|-fno-fast-math  -ffp-contract=fast|off\n"
@@ -214,6 +215,7 @@ int main(int argumentCount, char *argumentValues[]) {
 	bool emitCompletions = false;
 	bool dumpPurity = false;
 	bool dumpDependencies = false;
+	std::optional<BodyCheckMode> bodyCheckMode;
 	bool incrementalStatistics = false;
 	bool disableIncremental = false;
 	std::string incrementalDirectory;
@@ -245,6 +247,12 @@ int main(int argumentCount, char *argumentValues[]) {
 				return 1;
 			}
 			incrementalDirectory = args[argumentIndex];
+		} else if (arg.starts_with("--check=")) {
+			bodyCheckMode = parseBodyCheckMode(std::string_view(arg).substr(std::string_view("--check=").size()));
+			if (!bodyCheckMode) {
+				std::cerr << "Invalid --check value. Expected needed, project, or all." << std::endl;
+				return 1;
+			}
 		} else if (arg == "--no-incremental") {
 			disableIncremental = true;
 		} else if (arg == "--incremental-stats") {
@@ -456,7 +464,7 @@ int main(int argumentCount, char *argumentValues[]) {
 	if (dumpDependencies &&
 		(inputFile.empty() || explicitOutputModes != 0 || context.options.noMain || emitCompletions || dumpPurity ||
 		 explicitShaderStage || !context.options.outputPath.empty() || !incrementalDirectory.empty() || incrementalStatistics ||
-		 runLSP || runDAP || useStdio || enableLspTrace || commandSourceStart)) {
+		 runLSP || runDAP || useStdio || enableLspTrace || commandSourceStart || bodyCheckMode)) {
 		std::cerr << "--dump-dependencies requires a .dl file and cannot be combined with output or server modes" << std::endl;
 		return 1;
 	}
@@ -484,6 +492,17 @@ int main(int argumentCount, char *argumentValues[]) {
 			return 1;
 		}
 	}
+
+	if (bodyCheckMode && (runLSP || runDAP || useStdio || (inputFile.empty() && !commandSourceStart))) {
+		std::cerr << "--check requires source to compile" << std::endl;
+		return 1;
+	}
+	if ((emitCompletions || dumpPurity) && bodyCheckMode && *bodyCheckMode != BodyCheckMode::All) {
+		std::cerr << "Completion and purity inspection require --check=all" << std::endl;
+		return 1;
+	}
+	context.options.bodyCheckMode =
+		bodyCheckMode.value_or(emitCompletions || dumpPurity ? BodyCheckMode::All : BodyCheckMode::Needed);
 
 	if (disableIncremental && (!incrementalDirectory.empty() || incrementalStatistics)) {
 		std::cerr << "--no-incremental cannot be combined with --cache-dir or --incremental-stats" << std::endl;

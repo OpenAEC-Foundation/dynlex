@@ -49,6 +49,8 @@ class InferenceBodySources {
 	}
 	VariableReference *declaration(const Json &value) const {
 		Section *owner = section(value.at(0));
+		if (context.hasPendingBodyMatches(owner))
+			requireCompilerInvariant(context.matchBodyOnDemand(owner), "cached source declaration has invalid syntax");
 		if (context.demandBodyResolution)
 			context.demandBodyResolution(owner);
 		return owner->variableDefinitions.at(value.at(1).get<std::string>());

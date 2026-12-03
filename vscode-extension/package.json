@@ -253,6 +253,16 @@
                 "description": "Working directory for the debugged program (defaults to workspace root)",
                 "default": "${workspaceFolder}"
               },
+              "check": {
+                "type": "string",
+                "enum": [
+                  "needed",
+                  "project",
+                  "all"
+                ],
+                "default": "needed",
+                "description": "Choose which unused function bodies to check for pattern errors. Needed checks the program being compiled, project also checks your source files, and all includes installed libraries."
+              },
               "stopOnEntry": {
                 "type": "boolean",
                 "description": "Automatically stop after launch",

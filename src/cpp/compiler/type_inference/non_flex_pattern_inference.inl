@@ -115,6 +115,10 @@
 	}
 	if (!inst.inferring && !hasReusableInstantiation) {
 		int failureBase = static_cast<int>(context.diagnosticTraceDepth());
+		if (!context.parseContext.matchBodyOnDemand(matchedSection)) {
+			context.fail(context.parseContext.failedBodyMatches.at(matchedSection).front(), 2, false);
+			return true;
+		}
 		ScopedSectionLocalVariableState calleeVariableState(context.parseContext, matchedSection);
 		if (context.trial)
 			inst.body = context.cloneSectionBody(matchedSection, nullptr, storageScope);

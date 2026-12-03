@@ -10,12 +10,14 @@ class InferenceSourceIndex {
 		: context(context), paths(paths), sections(sections), statistics(statistics) {
 		auto start = Clock::now();
 		for (const auto &[_, section] : sections)
-			if (std::ranges::any_of(section->codeLines, [](const CodeLine *line) {
+			if (!context.hasPendingBodyMatches(section) && std::ranges::any_of(section->codeLines, [](const CodeLine *line) {
 				return line->expression.materialized() != nullptr;
 			}))
 				indexScope(*section);
 		requireCompilerInvariant(!context.sourceExpressionPublished, "source expression index already has a publisher");
 		context.sourceExpressionPublished = [this](CodeLine *line, Expression *expression) {
+			if (this->context.hasPendingBodyMatches(line->section))
+				return;
 			auto started = Clock::now();
 			size_t prior = nodes.size();
 			if (indexScope(*line->section)) {
@@ -32,20 +34,33 @@ class InferenceSourceIndex {
 			this->statistics.inferenceSourceIndexMilliseconds += elapsedMilliseconds(started);
 		};
 		context.bodyBindingObservers[this] = [this](Section &owner) {
-			if (!definitionsReady)
-				return;
 			auto started = Clock::now();
+			size_t prior = nodes.size();
 			auto visit = [&](auto &&self, Section &scope) -> void {
-				for (const auto &[name, definition] : scope.variableDefinitions) {
-					auto [entry, inserted] =
-						definitions.emplace(normalizeBindingReference(definition), Json::array({this->paths.at(&scope), name}));
-					(void)entry;
-					this->statistics.inferenceSourceDefinitionsIndexed += inserted;
+				for (CodeLine *line : scope.codeLines) {
+					if (Expression *expression = line->expression.materialized()) {
+						indexScope(scope);
+						size_t root = lineRoots.at(line);
+						Root &source = roots.at(root);
+						if (!source.expression) {
+							source.expression = expression;
+							indexExpression(expression, root, nullptr, {});
+						}
+					}
 				}
+				if (definitionsReady)
+					for (const auto &[name, definition] : scope.variableDefinitions) {
+						auto [entry, inserted] = definitions.emplace(
+							normalizeBindingReference(definition), Json::array({this->paths.at(&scope), name})
+						);
+						(void)entry;
+						this->statistics.inferenceSourceDefinitionsIndexed += inserted;
+					}
 				for (Section *child : scope.children)
 					self(self, *child);
 			};
 			visit(visit, owner);
+			this->statistics.inferenceSourceExpressionsIndexed += nodes.size() - prior;
 			this->statistics.inferenceSourceIndexMilliseconds += elapsedMilliseconds(started);
 		};
 		statistics.inferenceSourceIndexBuilds++;
@@ -102,10 +117,13 @@ class InferenceSourceIndex {
 	Expression *decodeExpression(const Json &site) const {
 		statistics.inferenceSourceExpressionLookups++;
 		const std::string &path = site.at(0).get_ref<const std::string &>();
-		if (!indexedScopes.contains(sections.at(path))) {
+		Section *scope = sections.at(path);
+		if (context.hasPendingBodyMatches(scope))
+			requireCompilerInvariant(context.matchBodyOnDemand(scope), "cached source expression has invalid syntax");
+		if (!indexedScopes.contains(scope)) {
 			auto started = Clock::now();
 			size_t prior = nodes.size();
-			indexScope(*sections.at(path));
+			indexScope(*scope);
 			statistics.inferenceSourceExpressionsIndexed += nodes.size() - prior;
 			statistics.inferenceSourceIndexMilliseconds += elapsedMilliseconds(started);
 		}
@@ -155,11 +173,12 @@ class InferenceSourceIndex {
 		scopeRootStarts.emplace(&section, roots.size());
 		const std::string &path = paths.at(&section);
 		std::unordered_map<std::string, size_t> occurrences;
+		bool pending = context.hasPendingBodyMatches(&section);
 		for (CodeLine *line : section.codeLines)
 			if (line->expression) {
 				std::string text = digest(line->rightTrimmedText);
 				size_t root = roots.size();
-				roots.push_back({path, text, occurrences[text]++, line, line->expression.materialized()});
+				roots.push_back({path, text, occurrences[text]++, line, pending ? nullptr : line->expression.materialized()});
 				const Root &source = roots.back();
 				rootExpressions.emplace(RootKey{source.path, source.text, source.occurrence}, root);
 				requireCompilerInvariant(lineRoots.emplace(line, root).second, "canonical source line has two owning scopes");

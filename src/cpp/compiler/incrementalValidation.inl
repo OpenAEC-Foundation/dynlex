@@ -6,6 +6,7 @@ class IncrementalValidation {
 	BuildStatistics &statistics;
 	IncrementalSourceScopes &sourceScopes;
 	std::function<Json()> load;
+	std::function<bool(const Section *)> hasValidatedFinalBody;
 	Json records = Json::object();
 	bool loaded = false, prepared = false;
 	std::map<const Section *, std::string> paths;
@@ -114,6 +115,12 @@ class IncrementalValidation {
 		});
 	}
 	bool unit(Section *section, const std::function<bool()> &execute) {
+		// Cold body products are recorded after capture validation. The final
+		// matcher proof also validates the inputs to that successful check.
+		if (hasValidatedFinalBody(section)) {
+			statistics.validation.reused++;
+			return true;
+		}
 		prepare();
 		const std::string &path = paths.at(section);
 		auto prior = records.find(path);
@@ -155,9 +162,11 @@ class IncrementalValidation {
 
   public:
 	IncrementalValidation(
-		ParseContext &context, BuildStatistics &statistics, IncrementalSourceScopes &sourceScopes, std::function<Json()> load
+		ParseContext &context, BuildStatistics &statistics, IncrementalSourceScopes &sourceScopes, std::function<Json()> load,
+		std::function<bool(const Section *)> hasValidatedFinalBody
 	)
-		: context(context), statistics(statistics), sourceScopes(sourceScopes), load(std::move(load)) {}
+		: context(context), statistics(statistics), sourceScopes(sourceScopes), load(std::move(load)),
+		  hasValidatedFinalBody(std::move(hasValidatedFinalBody)) {}
 	bool run() {
 		ValidationHooks hooks;
 		hooks.work = &statistics.validation;

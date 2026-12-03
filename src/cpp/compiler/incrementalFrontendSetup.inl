@@ -71,6 +71,10 @@ context.prepareDeferredMatcherReplay = [&](std::list<PatternReference *> &refere
 		if (!retained.contains(owner))
 			demanded.push_back(const_cast<Section *>(owner));
 	for (Section *owner : demanded) {
+		if (prior && prior->at("matcher_projection").at("on_demand_outlines").contains(initialParameterCounts.path(*owner))) {
+			context.pendingBodyMatches.try_emplace(owner);
+			continue;
+		}
 		context.materializeSourceOwnerReferences(owner);
 		const auto source = sourceOwnerReferences(*owner);
 		references.insert(references.end(), source.begin(), source.end());

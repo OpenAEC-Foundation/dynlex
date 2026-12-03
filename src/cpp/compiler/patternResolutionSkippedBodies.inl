@@ -63,7 +63,10 @@ static void deferSkippedBodyReferences(
 
 // Replaying the saved resolution is necessary even when the body currently
 // has no direct call. Later inference can request it through a function value.
-static void replayCachedBodies(ParseContext &context, std::list<PatternReference *> &deferred, SkippedCachedBodies &skipped) {
+static void replayCachedBodies(
+	ParseContext &context, std::list<PatternReference *> &deferred, SkippedCachedBodies &skipped,
+	std::unordered_set<PatternReference *> &declarationIndependent
+) {
 	if (skipped.empty())
 		return;
 	std::vector<Section *> sections;
@@ -78,5 +81,10 @@ static void replayCachedBodies(ParseContext &context, std::list<PatternReference
 			++entry;
 		}
 	}
+	// The signature proof for these bodies is already accepted. Their
+	// references can wait just like references outside signature discovery.
+	size_t before = deferred.size();
 	deferSkippedBodyReferences(context, deferred, skipped, sections);
+	if (context.options.bodyCheckMode != BodyCheckMode::All)
+		declarationIndependent.insert(std::next(deferred.begin(), before), deferred.end());
 }

@@ -68,6 +68,8 @@ def check_matcher_fingerprint_work(root, build):
     check_matcher_segment_reuse(root, build)
     check_classification_segment_eviction(root, build)
     check_precedence_rematch_work(root, build)
+    check_body_matching_on_demand(root, build)
+    check_body_check_modes(root, build)
 
 
 def check_precedence_rematch_work(root, build):
@@ -100,6 +102,109 @@ function {integer:left} times {integer:right}:
     assert ordinary[0]['precedence_rematches'] + edited[0]['precedence_rematches'] > 0, \
         "no syntax rematch repaired the operand rejected by precedence"
     assert edited[1:] == build(False, entry=main)[1:]
+
+
+def check_body_matching_on_demand(root, build):
+    main = root / "body_matching_on_demand.dl"
+    declarations = """function set variable to value:
+    replacement: @intrinsic("store", variable, value)
+to get [scaled] input:
+    set factor to 2
+    @intrinsic("return", @intrinsic("multiply", input, factor))
+to [unused operation]:
+    this expression has no matching pattern
+"""
+    run_scaled = '@intrinsic("return", @intrinsic("subtract", scaled 6, 12))\n'
+    main.write_text(declarations + run_scaled)
+    cold = build(entry=main)
+    assert cold[0]["body_references_deferred_to_inference"] > 0
+    assert 0 < cold[0]["body_references_matched_on_demand"] < cold[0]["body_references_deferred_to_inference"]
+    assert cold[1:] == build(False, entry=main)[1:]
+    assert cold[1:] == build(entry=main)[1:]
+
+    main.write_text(declarations + "unused operation\n" + run_scaled)
+    demanded = build(entry=main, success=False)
+    assert "This pattern couldn't be resolved" in demanded[1]
+    assert demanded[1:] == build(False, entry=main, success=False)[1:]
+
+    main.write_text(declarations.replace("this expression has no matching pattern", '@intrinsic("discard", 0)')
+                    + "unused operation\n" + run_scaled)
+    repaired = build(entry=main)
+    assert repaired[1:] == build(False, entry=main)[1:]
+
+    signature = root / "body_matching_implicit_parameter.dl"
+    signature.write_text("to [unused signature] input:\n    there is no pattern consuming input\n")
+    implicit = build(entry=signature, success=False)
+    assert "This pattern couldn't be resolved" in implicit[1]
+    assert implicit[1:] == build(False, entry=signature, success=False)[1:]
+
+    signature.write_text(signature.read_text().replace("] input:", "] {input}:"))
+    explicit = build(entry=signature)
+    assert explicit[0]["body_references_deferred_to_inference"] == 1
+    assert explicit[0]["body_references_matched_on_demand"] == 0
+    assert explicit[1:] == build(False, entry=signature)[1:]
+
+
+def check_body_check_modes(root, build):
+    project = root / "body_check_modes"
+    library = project / ".dynlex/packages/sample"
+    library.mkdir(parents=True)
+    metadata = {"schema": 1, "dependencies": {"sample": {"path": "../sample"}}}
+    (project / "dynlex.json").write_text(json.dumps(metadata))
+    (project / "dynlex.lock").write_text(json.dumps({
+        "schema": 1,
+        "requests": metadata["dependencies"],
+        "dependencies": {"sample": "sample"},
+        "packages": {"sample": {
+            "root": ".dynlex/packages/sample",
+            "exports": {"index.dl": "index.dl"},
+            "dependencies": {},
+        }},
+    }))
+    (library / "index.dl").write_text("import ./helper.dl\n")
+    helper = library / "helper.dl"
+    local = project / "local.dl"
+    main = project / "main.dl"
+    imports = "import sample\nimport ./local.dl\n"
+    main.write_text(imports)
+    library_good = 'to [unused library helper] {item}: @intrinsic("discard", item)\n'
+    library_bad = "to [unused library helper] {item}: missing library operation on item\n"
+    local_bad = "to [unused local helper] {item}: missing local operation on item\n"
+    helper.write_text(library_bad)
+    local.write_text(local_bad)
+
+    def verify(mode, *expected, cache_root=root / "cache"):
+        options = {"entry": main, "flags": [f"--check={mode}"], "success": not expected}
+        result = build(cache_root=cache_root, **options)
+        assert result[1:] == build(cache_root=cache_root, **options)[1:], "warm build changed diagnostics"
+        assert result[1:] == build(False, **options)[1:], "cache changed diagnostics"
+        errors = [line for line in result[1].splitlines() if ": Error:" in line]
+        for filename in (local.name, helper.name):
+            assert any(f"{filename}:" in line for line in errors) == (filename in expected), result[1]
+
+    verify("needed")
+    verify("project", local.name)
+    verify("all", local.name, helper.name)
+    verify("needed")  # An exhaustive check must not change the result of a fast build.
+
+    local.write_text(local_bad.replace("missing local operation on item", '@intrinsic("discard", item)'))
+    verify("project")
+    verify("all", helper.name)
+    main.write_text(imports + "unused library helper 1\n")
+    verify("needed", helper.name)
+    verify("project", helper.name)
+
+    helper.write_text(library_good)
+    verify("needed")
+    helper.write_text(library_bad)
+    main.write_text(imports)
+    verify("needed")  # Simultaneously introduce a body error and remove its final call.
+    verify("needed", cache_root=root / "fresh-body-check-cache")
+    verify("project")
+    verify("all", helper.name)
+    helper.write_text(library_bad.replace("{item}", "item"))
+    verify("needed", helper.name)
+    verify("project", helper.name)
 
 
 def check_matcher_segment_reuse(root, build):

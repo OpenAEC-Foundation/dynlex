@@ -158,6 +158,8 @@ Json captureAllFunctionProjection(
 	if (projectionWork)
 		projectionWork->compatibilityMilliseconds += elapsedMilliseconds(phaseStart);
 	for (const Section *section : reusable) {
+		if (context.hasPendingBodyMatches(section))
+			continue;
 		const std::string &path = paths.at(section);
 		bool reuseGlobalMatches = stableGlobalResolutionEnvironment && section->parent == context.mainSection;
 		if (context.deferredBodyResolution && context.deferredBodyResolution(section)) {
@@ -166,18 +168,16 @@ Json captureAllFunctionProjection(
 			continue;
 		}
 		if ((stableMatchingEnvironment || (stableGlobalFreeEnvironment && hasNoGlobalAccess(section)) || reuseGlobalMatches) &&
-			prior->at("bodies").contains(path) && prior->at("bodies").at(path) == projection.at("bodies").at(path) &&
+			prior->at("matches").contains(path) && prior->at("bodies").contains(path) &&
+			prior->at("bodies").at(path) == projection.at("bodies").at(path) &&
 			prior->at("declaration_fingerprints").at(path) == projection.at("declaration_fingerprints").at(path)) {
 			matches[path] = prior->at("matches").at(path);
 			matchEntries[path] = prior->at("match_entries").at(path);
 			if (reuseGlobalMatches && !stableMatchingEnvironment && !hasNoGlobalAccess(section) && projectionWork)
 				projectionWork->globalMatchesReused++;
 		} else {
-			const Json *oldEntries =
-				prior && prior->at("match_entries").contains(path) ? &prior->at("match_entries").at(path) : nullptr;
-			ResolvedReferenceMatches result = resolvedReferenceMatches(
-				sourceOwnerReferences(*section), paths, matcherCache, oldEntries,
-				oldEntries ? &prior->at("matches").at(path) : nullptr,
+			ResolvedReferenceMatches result = resolvedProjectionMatches(
+				sourceOwnerReferences(*section), paths, matcherCache, path, prior,
 				projectionWork ? &projectionWork->matchEntriesReused : nullptr
 			);
 			matches[path] = std::move(result.fingerprint);

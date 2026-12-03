@@ -77,10 +77,20 @@ def check_deferred_producer_version(root, build):
     unused = build(entry=main)
     assert unused[0]["type_inference_reused"]
     assert unused[0]["objects_built"] == 0 and unused[0]["link_ms"] == 0
-    main.write_text(changed.replace('"discard", 0', '"discard", 2'))
-    edited = compare_current_graph(root, main, build)
-    assert edited[0]["matched_dependency_owners_demanded"] == 1, \
-        "a newer deferred match producer reused stale dependency facts"
+    rebuilt = changed.replace('"discard", 0', '"discard", 2')
+    main.write_text(rebuilt)
+    compare_current_graph(root, main, build)
+    from test_incremental_program_cache import read_program
+    program = read_program(root / "cache", main)
+    declarations = program["all_function_projection"]["inactive"]
+    idle = next(path for path, value in declarations.items() if value["header"] == "idle:")
+    assert program["section_dependency_graph"]["matched"][idle]["input"] is None
+
+    main.write_text(rebuilt + "idle\n")
+    compare_current_graph(root, main, build)
+    graph = read_program(root / "cache", main)["section_dependency_graph"]
+    assert graph["matched"][idle]["input"] is not None
+    assert graph["matched"][idle]["dependencies"], "the demanded body lost its new match dependency"
 
 
 def check_selected_dependencies(root, build):

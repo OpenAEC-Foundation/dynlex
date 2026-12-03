@@ -25,7 +25,7 @@ def check_inactive_body_activation(root, build):
     assert activated[1:] == build(False, entry=main)[1:], "new function value consumed an unresolved cached body"
     assert activated[2] == b"spare\n"
     assert activated[0]["cached_body_resolution_references_skipped"] > 0
-    assert activated[0]["body_resolution_references_restored"] > 0
+    assert activated[0]["body_references_matched_on_demand"] > 0
     main.write_text(changed.replace('integer, "spare"', 'integer, "updated spare"'))
     updated = build(entry=main)
     assert updated[1:] == build(False, entry=main)[1:]

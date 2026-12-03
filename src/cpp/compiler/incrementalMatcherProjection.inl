@@ -28,7 +28,7 @@ struct InitialMatcherProjection {
 	std::vector<Owner> owners;
 	std::unordered_set<const Section *> constraintSourceOwners;
 	bool unitsCaptured = false;
-	const Json *priorUnits = nullptr, *published = nullptr;
+	const Json *priorProjection = nullptr, *priorUnits = nullptr, *published = nullptr;
 	const Json &projection() const { return published ? *published : value; }
 	size_t declarationsReused = 0;
 
@@ -39,6 +39,7 @@ struct InitialMatcherProjection {
 		auto initialTimer = measure(&MatcherProjectionWork::initial);
 		auto selectionTimer = measure(&MatcherProjectionWork::selection);
 		const Json *prior = previous ? &previous->at("matcher_projection") : nullptr;
+		priorProjection = previous;
 		priorUnits = prior;
 		declarationsReused = 0;
 		owners.clear();
@@ -90,6 +91,7 @@ struct InitialMatcherProjection {
 			{"source_match_results", Json::object()},
 			{"constraint_sources", Json::object()},
 			{"body_units", Json::object()},
+			{"on_demand_outlines", Json::object()},
 			{"final_body_units", Json::object()},
 			{"header_definitions", Json::object()},
 			{"initial_header_definitions", Json::object()},
@@ -176,11 +178,11 @@ struct InitialMatcherProjection {
 		return headers;
 	}
 
-	void captureSourceMatchResults(
+	void captureSourceMatchResults(Json &product,
 		const std::string &path, const std::vector<PatternReference *> &references, const Json &expanded,
 		const std::map<const Section *, std::string> &paths, IncrementalMatcherCache &matcherCache, bool retained = false
 	) {
-		const Json &entries = value.at("source_match_units").at(path);
+		const Json &entries = product.at("source_match_units").at(path);
 		const Json *oldEntries = priorUnits && priorUnits->at("source_match_units").contains(path)
 									 ? &priorUnits->at("source_match_units").at(path)
 									 : nullptr;
@@ -197,7 +199,7 @@ struct InitialMatcherProjection {
 		// consumers depend only on their settled semantic result fingerprint.
 		if (matcherCache.contains(results))
 			matcherCache.retain(results);
-		value.at("source_match_results")[path] = std::move(results);
+		product.at("source_match_results")[path] = std::move(results);
 	}
 
 	void captureBodyUnits(
@@ -214,6 +216,18 @@ struct InitialMatcherProjection {
 				owner.references = sourceOwnerReferences(*owner.section);
 			if (!owner.topLevel)
 				continue;
+			if (auto pending = context.pendingBodyMatches.find(owner.section); pending != context.pendingBodyMatches.end()) {
+				if (context.retainedSourceOwners.contains(owner.section)) {
+					const auto &key = priorUnits->at("on_demand_outlines").at(owner.path);
+					value.at("on_demand_outlines")[owner.path] = key;
+					matcherCache.retain(key.get_ref<const std::string &>());
+				} else if (pending->second.size() == owner.referenceCount) {
+					// These reference identities describe the outline alone. A
+					// settled body result is recorded separately after demand.
+					value.at("on_demand_outlines")[owner.path] = matcherCache.recordReferenceKeys(owner.references);
+				}
+				continue;
+			}
 			if (context.retainedSourceOwners.contains(owner.section) ||
 				(context.deferredBodyResolution && context.deferredBodyResolution(owner.section))) {
 				value.at("body_units")[owner.path] = priorUnits->at("body_units").at(owner.path);
@@ -268,6 +282,49 @@ struct InitialMatcherProjection {
 		}
 	}
 
+	void captureResolvedBody(
+		Json &product, const Owner &owner, const Json &expanded, const std::map<const Section *, std::string> &paths,
+		IncrementalMatcherCache &matcherCache
+	) {
+		if (owner.demandEligible) {
+			std::vector<std::pair<size_t, PatternReference *>> references;
+			for (size_t index = 0; index < owner.references.size(); index++)
+				references.emplace_back(index, owner.references[index]);
+			if (auto key = matcherCache.recordBodyResolution(references, false)) {
+				product.at("final_body_units")[owner.path] = std::move(*key);
+				product.at("header_definitions")[owner.path] = headerDefinitions(owner, paths);
+			}
+		}
+		// Most bodies retain their references through expansion. Store only
+		// overrides for bodies whose earlier matcher boundary differs.
+		const Json &finalEntries = expanded.at("match_entries");
+		auto referenceTimer = measure(&MatcherProjectionWork::referenceTables);
+		std::string key = matcherCache.recordReferenceKeys(owner.references);
+		std::vector<PatternReference *> unitReferences;
+		forEachInferenceSourceReference(*owner.section, [&](PatternReference *reference) {
+			unitReferences.push_back(reference);
+		});
+		orderSourceReferences(unitReferences);
+		product.at("source_match_units")[owner.path] =
+			unitReferences == owner.references ? key : matcherCache.recordReferenceKeys(unitReferences);
+		captureSourceMatchResults(product, owner.path, unitReferences, expanded, paths, matcherCache);
+		referenceTimer.stop();
+		if (!finalEntries.contains(owner.path) || finalEntries.at(owner.path).get_ref<const std::string &>() != key)
+			product.at("match_overrides")[owner.path] = std::move(key);
+	}
+
+	void publishMatchedBody(
+		const Section &section, Json &expanded, const std::map<const Section *, std::string> &paths,
+		IncrementalMatcherCache &matcherCache, size_t *reused
+	) {
+		auto owner = std::ranges::find(owners, &section, &Owner::section);
+		requireCompilerInvariant(owner != owners.end(), "demanded body has no matcher owner");
+		auto result = resolvedProjectionMatches(owner->references, paths, matcherCache, owner->path, priorProjection, reused);
+		expanded.at("matches")[owner->path] = std::move(result.fingerprint);
+		expanded.at("match_entries")[owner->path] = std::move(result.entries);
+		captureResolvedBody(expanded.at("matcher_projection"), *owner, expanded, paths, matcherCache);
+	}
+
 	Json finish(
 		const ParseContext &context, const Json &expanded, IncrementalMatcherCache &matcherCache,
 		const std::map<std::string, Section *> &sections
@@ -285,13 +342,15 @@ struct InitialMatcherProjection {
 		for (const auto &[path, section] : sections)
 			paths.emplace(section, path);
 		for (Owner &owner : owners) {
+			if (context.hasPendingBodyMatches(owner.section))
+				continue;
 			captureConstraintSources(owner, context);
 			if (owner.references.empty() && !context.retainedSourceOwners.contains(owner.section))
 				owner.references = sourceOwnerReferences(*owner.section);
 			if (context.retainedSourceOwners.contains(owner.section) ||
 				(context.deferredBodyResolution && context.deferredBodyResolution(owner.section))) {
 				value.at("source_match_units")[owner.path] = priorUnits->at("source_match_units").at(owner.path);
-				captureSourceMatchResults(owner.path, owner.references, expanded, paths, matcherCache, true);
+				captureSourceMatchResults(value, owner.path, owner.references, expanded, paths, matcherCache, true);
 				for (const char *field : {"final_body_units", "header_definitions"})
 					value.at(field)[owner.path] = priorUnits->at(field).at(owner.path);
 				matcherCache.retain(value.at("final_body_units").at(owner.path).get_ref<const std::string &>());
@@ -299,35 +358,12 @@ struct InitialMatcherProjection {
 					value.at("match_overrides")[owner.path] = priorUnits->at("match_overrides").at(owner.path);
 				continue;
 			}
-			if (owner.demandEligible) {
-				std::vector<std::pair<size_t, PatternReference *>> references;
-				for (size_t index = 0; index < owner.references.size(); index++)
-					references.emplace_back(index, owner.references[index]);
-				if (auto key = matcherCache.recordBodyResolution(references, false)) {
-					value.at("final_body_units")[owner.path] = std::move(*key);
-					value.at("header_definitions")[owner.path] = headerDefinitions(owner, paths);
-				}
-			}
-			// Most bodies retain their references through expansion. Store only
-			// overrides for bodies whose earlier matcher boundary differs.
-			const Json &finalEntries = expanded.at("match_entries");
-			auto referenceTimer = measure(&MatcherProjectionWork::referenceTables);
-			std::string key = matcherCache.recordReferenceKeys(owner.references);
-			std::vector<PatternReference *> unitReferences;
-			forEachInferenceSourceReference(*owner.section, [&](PatternReference *reference) {
-				unitReferences.push_back(reference);
-			});
-			orderSourceReferences(unitReferences);
-			value.at("source_match_units")[owner.path] =
-				unitReferences == owner.references ? key : matcherCache.recordReferenceKeys(unitReferences);
-			captureSourceMatchResults(owner.path, unitReferences, expanded, paths, matcherCache);
-			referenceTimer.stop();
-			if (!finalEntries.contains(owner.path) || finalEntries.at(owner.path).get_ref<const std::string &>() != key)
-				value.at("match_overrides")[owner.path] = std::move(key);
+			captureResolvedBody(value, owner, expanded, paths, matcherCache);
 		}
 		auto referenceTimer = measure(&MatcherProjectionWork::referenceTables);
 		for (const auto &[path, section] : sections) {
-			if ((section->parent && section->patternDefinitions.empty() && !hasCodegenSectionIdentity(*section)) ||
+			if (context.hasPendingBodyMatches(section) ||
+				(section->parent && section->patternDefinitions.empty() && !hasCodegenSectionIdentity(*section)) ||
 				value.at("source_match_units").contains(path))
 				continue;
 			std::vector<PatternReference *> references;
@@ -337,7 +373,7 @@ struct InitialMatcherProjection {
 			if (!references.empty()) {
 				orderSourceReferences(references);
 				value.at("source_match_units")[path] = matcherCache.recordReferenceKeys(references);
-				captureSourceMatchResults(path, references, expanded, paths, matcherCache);
+				captureSourceMatchResults(value, path, references, expanded, paths, matcherCache);
 			}
 		}
 		return std::move(value);

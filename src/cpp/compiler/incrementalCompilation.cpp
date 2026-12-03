@@ -528,10 +528,12 @@ bool compileIncrementally(
 					for (const auto &[path, record] : previousFailure->at("validation_units").items())
 						records[path] = record;
 				return records;
+			}, [&](const Section *section) {
+				return bodyDemand.hasValidatedFinalBody(section);
 			});
 			auto stageStart = Clock::now();
 			bool compiled = compileBeforeTypeInference(context.options.inputPath, context, [&]() {
-				return validation.run();
+				return bodyDemand.restoreFinalBodies() && validation.run();
 			});
 			statistics.frontendMilliseconds = elapsedMilliseconds(stageStart);
 			std::map<std::string, Section *> sections;
@@ -612,6 +614,15 @@ bool compileIncrementally(
 			// Signatures and scope rules are finalized before preinference. Their
 			// source inputs stay immutable through body inference and persistence.
 			std::map<std::string, std::string> inferenceInputFingerprints;
+			context.publishMatchedBody = [&](const Section &section) {
+				initialMatcherProjection.publishMatchedBody(
+					section, resolvedFunctionProjection, sectionPaths, matcherCache,
+					showStatistics ? &statistics.sourceProjectionWork.matchEntriesReused : nullptr
+				);
+				forEachInferenceSourceScope(section, [&](const Section &scope) {
+					inferenceInputFingerprints.erase(sectionPaths.at(&scope));
+				});
+			};
 			std::unique_ptr<IncrementalIRReuse> functionReuse;
 			std::unique_ptr<IncrementalInferenceReuse> inferenceReuse;
 			std::unordered_set<const Section *> graphStable;
@@ -638,6 +649,7 @@ bool compileIncrementally(
 			if (compiled && !reuseTypeInference)
 				compiled = finishTypeInference(context);
 			statistics.inferenceMilliseconds = elapsedMilliseconds(stageStart);
+			context.publishMatchedBody = {};
 			statistics.reusedRootExecution = context.reuseRootExecution;
 			auto constraintSnapshotStart = Clock::now();
 			Json constraintState = captureCurrentConstraintState(

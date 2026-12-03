@@ -375,6 +375,7 @@ std::shared_ptr<InstantiatedSectionBody> ParseContext::cloneSectionBody(
 ) {
 	if (!section)
 		return {};
+	requireCompilerInvariant(!hasPendingBodyMatches(section), "body cloned before syntax resolution");
 	if (demandBodyResolution)
 		demandBodyResolution(section);
 	auto cloneStarted = std::chrono::steady_clock::now();

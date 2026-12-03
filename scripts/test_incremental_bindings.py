@@ -1,7 +1,12 @@
 """Binding ownership is a persistent product of named lexical queries."""
 
 
-def check_variable_binding_units(root, build):
+def check_variable_binding_units(root, compile_source):
+    # Exercise eager binding products. A build that keeps a complete function
+    # encoded can reuse the function without evaluating its binding queries.
+    def build(*args, flags=(), **kwargs):
+        return compile_source(*args, flags=(*flags, "--check=all"), **kwargs)
+
     from test_incremental_binding_domains import check_binding_domain_index
     check_binding_domain_index(root, build)
     main = root / 'binding_units.dl'

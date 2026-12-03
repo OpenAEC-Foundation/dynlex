@@ -233,7 +233,7 @@ std::string IncrementalMatcherCache::precedenceDigest() {
 
 bool IncrementalMatcherCache::available(MatchOptions options) {
 	if (options.acceptLiterals || options.maxSteps ||
-		context.compilationStage > ParseContext::CompilationStage::ResolvedPatternPrecedence)
+		(context.compilationStage > ParseContext::CompilationStage::ResolvedPatternPrecedence && !context.matchingBodyOnDemand))
 		return false;
 	for (const PatternTreeNode *root : context.patternTrees) {
 		if (!root)
@@ -296,7 +296,8 @@ std::string IncrementalMatcherCache::key(PatternReference &reference, bool track
 	}
 	const MatcherKeyLiterals &literals = *reference.matcherKeyLiterals;
 	Fingerprint fingerprint;
-	bool precedencePhase = context.compilationStage == ParseContext::CompilationStage::ResolvedPatternPrecedence;
+	bool precedencePhase =
+		context.matchingBodyOnDemand || context.compilationStage == ParseContext::CompilationStage::ResolvedPatternPrecedence;
 	fingerprint.boolean(precedencePhase);
 	if (precedencePhase)
 		fingerprint.string(precedenceDigest());

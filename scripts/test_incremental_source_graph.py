@@ -25,7 +25,7 @@ def check_source_only_graph_reuse(root, build):
     inactive = build(entry=main)
     assert inactive[1:] == build(False, entry=main)[1:]
     assert inactive[0]["type_inference_reused"] and inactive[0]["dependency_graph_ms"] == 0
-    # The unused producer can stay pending until an active edit demands a graph.
+    # Rebuilding an active dependency graph leaves the unused body pending.
     published = selected.replace('item, 2', 'item, 3')
     main.write_text(published)
     compare_current_graph(root, main, build)
@@ -33,14 +33,17 @@ def check_source_only_graph_reuse(root, build):
     declarations = program["all_function_projection"]["inactive"]
     unused = next(path for path, value in declarations.items() if "unused" in value["header"])
     identity = next(path for path, value in declarations.items() if "identity" in value["header"])
-    assert identity in program["section_dependency_graph"]["forward"][unused], \
-        "a changed source-only section retained its previous edges"
+    graph = program["section_dependency_graph"]
+    assert graph["matched"][unused]["input"] is None
+    assert identity not in graph["forward"][unused], "building the graph matched an unused function"
 
     activated = published + 'unused 5\n'
     main.write_text(activated)
     compare_current_graph(root, main, build)
-    assert read_program(root / "cache", main)["section_dependency_graph"]["instantiations"][unused], \
-        "a newly inferred section retained its source-only product"
+    graph = read_program(root / "cache", main)["section_dependency_graph"]
+    assert graph["matched"][unused]["input"] is not None
+    assert identity in graph["forward"][unused], "the newly matched body lost its source dependency"
+    assert graph["instantiations"][unused], "a newly inferred section retained its source-only product"
     main.write_text(activated.replace('to get identity {item}:', 'to get renamed {item}:'))
     assert build(entry=main, success=False)[1:] == build(False, entry=main, success=False)[1:]
     main.write_text(activated)

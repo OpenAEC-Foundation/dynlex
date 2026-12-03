@@ -14,6 +14,10 @@ bool inside(const fs::path &path, const fs::path &root) {
 	return !relative.empty() && *relative.begin() != "..";
 }
 
+bool isPackageStorageDirectory(const fs::path &path) {
+	return path.filename() == "packages" && path.parent_path().filename() == ".dynlex";
+}
+
 std::string packagePath(const Json &value) {
 	const auto result = value.get<std::string>();
 	fs::path path(result);
@@ -28,6 +32,14 @@ std::string packagePath(const Json &value) {
 }
 } // namespace
 
+bool isInstalledPackageSource(std::string_view canonicalPath) {
+	for (fs::path ancestor = fs::path(canonicalPath).parent_path(); ancestor.has_relative_path();
+		 ancestor = ancestor.parent_path())
+		if (isPackageStorageDirectory(ancestor))
+			return true;
+	return false;
+}
+
 bool resolvePackageImport(
 	const std::string &requested, const std::string &importer, ParseContext &context, std::optional<PackageImport> &resolved,
 	bool &handled, Range site
@@ -40,7 +52,7 @@ bool resolvePackageImport(
 	// Installed sources belong to the consuming project's lock. A package may
 	// distribute its own application manifest without changing that ownership.
 	for (auto ancestor = directory; !ancestor.empty(); ancestor = ancestor.parent_path()) {
-		if (ancestor.filename() == "packages" && ancestor.parent_path().filename() == ".dynlex") {
+		if (isPackageStorageDirectory(ancestor)) {
 			directory = ancestor.parent_path().parent_path();
 			break;
 		}

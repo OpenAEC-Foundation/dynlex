@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -74,7 +75,9 @@ class DapServer {
 	void handleGdbRecord(const MiRecord &record);
 
 	// Helpers
-	bool compileDlFile(const std::string &dlFile, const std::string &outputPath, std::string &errorOutput);
+	bool compileDlFile(
+		const std::string &dlFile, const std::string &outputPath, std::string_view checkMode, std::string &errorOutput
+	);
 	std::string findSelfPath() const;
 	std::string demangleFunctionName(const std::string &mangled);
 

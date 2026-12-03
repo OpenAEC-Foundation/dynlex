@@ -25,6 +25,12 @@ class IncrementalInferenceController {
 		inferredContext = &context;
 		preparing = true;
 		probeFunction = infer;
+		// Comparing a prior concrete inference unit consumes its source match
+		// identity. Resolve these bodies before dependency checks memoize inputs.
+		const Json &priorVariants = previous.at("section_dependency_graph").at("instantiations");
+		for (const auto &[section, path] : paths)
+			if (context.hasPendingBodyMatches(section) && priorVariants.contains(path) && !priorVariants.at(path).empty())
+				context.matchBodyOnDemand(const_cast<Section *>(section));
 		InferenceUnitInputs lookupInputs(context, projection, paths, statistics, fingerprints);
 		reads.finalizeInterfaces(previous.at("section_dependency_graph").at("callable_lookups"), [&](const auto &path) {
 			return lookupInputs.declarationFingerprint(path);
@@ -287,7 +293,8 @@ class IncrementalInferenceController {
 		std::map<InferenceUnitKey, Request> candidates;
 		for (const auto &[section, path] : paths) {
 			if ((!globalReaders && !hasNoGlobalAccess(section)) || !summaries.contains(path) ||
-				!prior.at("matches").contains(path) || !projection.at("matches").contains(path) ||
+				!prior.at("matches").contains(path) ||
+				(!projection.at("matches").contains(path) && !inferredContext->hasPendingBodyMatches(section)) ||
 				prior.at("declaration_fingerprints").at(path) != projection.at("declaration_fingerprints").at(path))
 				continue;
 			statistics.preinferDependencyGraphSectionsChecked++;

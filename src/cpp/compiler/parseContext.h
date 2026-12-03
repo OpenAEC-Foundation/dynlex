@@ -1,5 +1,6 @@
 #pragma once
 #include "bindingResolution.h"
+#include "bodyCheckMode.h"
 #include "codeLine.h"
 #include "compilerUtils.h"
 #include "diagnostic.h"
@@ -144,6 +145,13 @@ struct ParseContext {
 	std::function<std::vector<RestoredBodyReference>(std::list<PatternReference *> &)> restoreDeferredBodyUnits;
 	std::function<bool(const Section *)> deferredBodyResolution;
 	std::function<void(Section *)> demandBodyResolution;
+	// Cold body syntax stays pending until an inference consumer needs the body.
+	std::unordered_map<const Section *, std::list<PatternReference *>> pendingBodyMatches;
+	std::unordered_map<const Section *, std::vector<Diagnostic>> failedBodyMatches;
+	std::function<void(const Section &)> publishMatchedBody;
+	bool matchingBodyOnDemand = false;
+	bool hasPendingBodyMatches(const Section *scope) const;
+	bool matchBodyOnDemand(Section *body);
 	std::function<std::optional<std::vector<PatternDefinition *>>(CodeLine *)> deferredHeaderDefinitions;
 	std::function<void(PatternReference *)> restoredBodyReference;
 	std::function<void(PatternDefinition &)> demandBodiesForDefinition;
@@ -240,6 +248,7 @@ struct ParseContext {
 	size_t bodyResolutionReferencesRestored = 0;
 	size_t bodyResolutionMatchCacheHits = 0;
 	size_t bodyResolutionMatchComputations = 0;
+	size_t bodyReferencesDeferredToInference = 0, bodyReferencesMatchedOnDemand = 0;
 	size_t variableLikeCountReferencesScanned = 0;
 	size_t patternPrecedenceGraphEdges = 0;
 	size_t precedenceRematches = 0;
@@ -312,6 +321,7 @@ struct ParseContext {
 		int maxResolutionIterations = 256;
 		bool emitDebugInfo = false;
 		bool traceExecution = false;
+		BodyCheckMode bodyCheckMode = BodyCheckMode::All;
 	} options;
 
 	// LLVM

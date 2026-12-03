@@ -36,7 +36,7 @@ std::vector<VariableReference *> captureReferences(Section *function, const std:
 	return references;
 }
 
-static bool validateFunctionCaptures(ParseContext &context, Section *function, const ValidationHooks &hooks) {
+bool validateFunctionCaptures(ParseContext &context, Section *function, const ValidationHooks &hooks) {
 	bool deferredCallback = function->receiverParameter != nullptr;
 	auto read = [&](Section *section, ValidationRead kind, std::string_view name = {}) {
 		if (hooks.read)
@@ -83,7 +83,8 @@ bool validate(ParseContext &context) { return validate(context, {}); }
 
 bool validate(ParseContext &context, const ValidationHooks &hooks) {
 	const auto validateCallbacks = [&](auto &&self, Section *section) -> bool {
-		if (section->receiverParameter || (section->type == SectionType::Function && !section->isFlex)) {
+		if (!context.hasPendingBodyMatches(section) &&
+			(section->receiverParameter || (section->type == SectionType::Function && !section->isFlex))) {
 			auto execute = [&]() {
 				return validateFunctionCaptures(context, section, hooks);
 			};
