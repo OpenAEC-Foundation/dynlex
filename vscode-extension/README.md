@@ -13,11 +13,22 @@ VSCodium, and other compatible editors.
 ## Requirements
 
 - Visual Studio Code 1.91 or newer, or a compatible editor
-- The `dynlex` compiler must be installed and accessible
-- By default, the extension prefers a workspace `build/dynlex`, then a bundled binary, then `dynlex` on `PATH`
+- A DynLex compiler. The extension offers to install the compiler when you open
+  a DynLex file and it cannot find one.
 
-Install DynLex from [dynlex.com](https://dynlex.com/) before enabling the
-extension.
+## Install DynLex
+
+**Install for me** downloads the compiler version matching the extension and
+stores it in the editor’s user storage. **Install for all users** runs the
+native installer and may request administrator approval. Both choices are
+available on Windows and macOS. On Linux, system installation requires APT and
+a running Polkit authentication agent. The Linux portable compiler still
+requires the [system libraries listed in the DynLex setup guide](https://dynlex.com/).
+
+Use **DynLex: Install DynLex** from the Command Palette to reopen the chooser.
+The extension discovers installed compilers and remembers your chosen install
+scope. Set `dynlex.server.path` to use a compiler required by your project.
+A relative setting resolves from the workspace folder.
 
 ## Extension Settings
 
@@ -42,7 +53,8 @@ Libraries** recreates the installed files from `dynlex.lock`. Ctrl+. on a missin
 library import offers the same Add Library flow. Open your application folder;
 there is no need to work inside a library checkout.
 
-- **DynLex: Restart Language Server**: Restart the language server if it becomes unresponsive
+- **DynLex: Install DynLex** opens the compiler installer.
+- **DynLex: Restart Language Server** restarts the language server.
 
 ## Token Types
 

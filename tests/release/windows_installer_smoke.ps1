@@ -19,6 +19,28 @@ $arguments = "/i `"$($msi.FullName)`" /qn /norestart INSTALL_ROOT=`"$installatio
 $installed = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru -NoNewWindow
 if ($installed.ExitCode -ne 0) { throw "Windows installer failed with exit code $($installed.ExitCode)." }
 $dynlex = Get-Item (Join-Path $installationRoot 'bin/dynlex.exe')
+$registry = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\dynlex.exe'
+if ($registry.GetValue('') -ne $dynlex.FullName) {
+  throw "The system compiler's App Paths entry does not resolve to the installed executable."
+}
+$bin = $dynlex.DirectoryName
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';'
+if (@($machinePath | Where-Object { $_.TrimEnd('\') -eq $bin }).Count -ne 1) {
+  throw "The system PATH must contain the installed compiler directory exactly once."
+}
+$portableName = (bash ./scripts/release-asset.sh name "windows-$Architecture-tar").Trim()
+if ($LASTEXITCODE -ne 0) { throw "Could not resolve the Windows portable asset name." }
+$portableArchive = Get-Item -LiteralPath "release-artifacts/windows/$portableName"
+$portableRoot = Join-Path $env:RUNNER_TEMP 'DynLex portable'
+New-Item -ItemType Directory -Path $portableRoot | Out-Null
+& "$env:SystemRoot\System32\tar.exe" -xzf $portableArchive.FullName -C $portableRoot --no-same-owner
+if ($LASTEXITCODE -ne 0) { throw "Could not extract the portable compiler." }
+$portableCompiler = Join-Path $portableRoot 'bin/dynlex.exe'
+./scripts/verify-windows-signature.ps1 -Path $portableCompiler
+$portableVersion = & $portableCompiler --version
+if ($LASTEXITCODE -ne 0 -or $portableVersion -ne (Get-Content 'metadata/VERSION' -Raw).Trim()) {
+  throw "The relocated portable compiler did not report the release version."
+}
 $pythonCommand = (Get-Command python.exe -ErrorAction Stop).Source
 $installedPayloadFiles = @(
   Get-ChildItem `
@@ -75,6 +97,13 @@ if (
   ($simpleOutput -join "`n") -ne (Get-Content "tests/required/simple/expected.txt" -Raw).TrimEnd()
 ) {
   throw "The executable produced by installed DynLex returned unexpected output."
+}
+$portableOutput = Join-Path $smokeRoot "portable-simple.exe"
+& $portableCompiler "tests/required/simple/main.dl" -o $portableOutput
+if ($LASTEXITCODE -ne 0) { throw "The portable DynLex compiler could not compile a simple program." }
+$portableResult = & $portableOutput
+if ($LASTEXITCODE -ne 0 -or $portableResult -ne $simpleOutput) {
+  throw "The portable compiler output differs from the MSI compiler output."
 }
 $graphicsExecutable = Join-Path $smokeRoot "graphics.exe"
 & $dynlex.FullName `

@@ -49,13 +49,12 @@ class WindowsUpgradeMetadataTests(unittest.TestCase):
 
     def test_patch_removes_the_other_published_installer_family(self) -> None:
         root = ET.parse(
-            PROJECT_DIRECTORY / "cmake/windows-installer-upgrades.xml",
+            PROJECT_DIRECTORY / "cmake/windows-installer.xml",
         ).getroot()
-        fragments = root.findall("./CPackWiXFragment")
-        self.assertEqual(len(fragments), 1)
-        self.assertEqual(fragments[0].attrib, {"Id": "#PRODUCT"})
+        product = root.find("./CPackWiXFragment[@Id='#PRODUCT']")
+        self.assertIsNotNone(product)
 
-        upgrades = fragments[0].findall("./Upgrade")
+        upgrades = product.findall("./Upgrade")
         self.assertEqual(len(upgrades), 1)
         self.assertEqual(
             upgrades[0].attrib,
@@ -75,6 +74,24 @@ class WindowsUpgradeMetadataTests(unittest.TestCase):
                 "Property": "DYNLEX_LEGACY_VERSION_FOUND",
             },
         )
+
+
+    def test_compiler_component_registers_the_system_executable(self) -> None:
+        root = ET.parse(
+            PROJECT_DIRECTORY / "cmake/windows-installer.xml",
+        ).getroot()
+        component = root.find("./CPackWiXFragment[@Id='CM_CP_bin.dynlex.exe']")
+        self.assertIsNotNone(component)
+        environment = component.find("./Environment")
+        self.assertEqual(environment.attrib, {
+            "Id": "DynLexMachinePath", "Name": "PATH", "Action": "set",
+            "Part": "last", "System": "yes", "Value": "[CM_DP_bin]",
+        })
+        registry = component.find("./RegistryValue")
+        self.assertEqual(registry.attrib["Root"], "HKLM")
+        self.assertEqual(registry.attrib["Key"],
+                         r"Software\Microsoft\Windows\CurrentVersion\App Paths\dynlex.exe")
+        self.assertEqual(registry.attrib["Value"], "[#CM_FP_bin.dynlex.exe]")
 
 
 if __name__ == "__main__":

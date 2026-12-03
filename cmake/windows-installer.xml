@@ -12,4 +12,11 @@
       />
     </Upgrade>
   </CPackWiXFragment>
+  <CPackWiXFragment Id="CM_CP_bin.dynlex.exe">
+    <Environment Id="DynLexMachinePath" Name="PATH" Action="set"
+      Part="last" System="yes" Value="[CM_DP_bin]" />
+    <RegistryValue Id="DynLexAppPath" Root="HKLM"
+      Key="Software\Microsoft\Windows\CurrentVersion\App Paths\dynlex.exe"
+      Type="string" Value="[#CM_FP_bin.dynlex.exe]" />
+  </CPackWiXFragment>
 </CPackWiXPatch>
