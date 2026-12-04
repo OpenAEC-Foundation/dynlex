@@ -70,6 +70,7 @@ def check_matcher_fingerprint_work(root, build):
     check_precedence_rematch_work(root, build)
     check_body_matching_on_demand(root, build)
     check_body_check_modes(root, build)
+    check_execution_matching_on_demand(root, build)
 
 
 def check_precedence_rematch_work(root, build):
@@ -205,6 +206,80 @@ def check_body_check_modes(root, build):
     helper.write_text(library_bad.replace("{item}", "item"))
     verify("needed", helper.name)
     verify("project", helper.name)
+
+
+def check_execution_matching_on_demand(root, build):
+    main = root / "execution_matching_on_demand.dl"
+    header = 'flex section whenever condition:\n    replacement: @intrinsic("if", condition)\n'
+    dead = '@intrinsic("equal", 1, 0)'
+    live = '@intrinsic("equal", 1, 1)'
+    bad = "there is no matching pattern here"
+
+    def verify(text, mode="needed", success=True):
+        main.write_text(header + text)
+        args = {"entry": main, "flags": [f"--check={mode}"], "success": success}
+        changed = build(**args)
+        assert changed[1:] == build(False, **args)[1:]
+        assert changed[1:] == build(**args)[1:]
+        if not success:
+            assert "This pattern couldn't be resolved" in changed[1]
+        return changed
+
+    for source in (f"whenever CONDITION:\n    {bad}\n",
+                   f"to run:\n    whenever CONDITION:\n        {bad}\nrun\n",
+                   f"to run:\n    whenever {live}:\n        whenever CONDITION:\n            {bad}\nrun\n"):
+        verify(source.replace("CONDITION", dead))
+        verify(source.replace("CONDITION", dead), "project", success=False)
+        verify(source.replace("CONDITION", dead), "all", success=False)
+        verify(source.replace("CONDITION", live), success=False)
+        verify(source.replace("CONDITION", '@intrinsic("equal", @intrinsic("command line argument count"), 1)'),
+               success=False)
+        verify(source.replace("CONDITION", dead))
+
+    result = verify(f"""to run:
+    @intrinsic("store", {{guard}}, {dead})
+    whenever guard:
+        {bad}
+run
+""")
+    assert result[0]["execution_references_left_unmatched"] > 0
+
+    verify(f"""to run:
+    whenever {live}:
+        @intrinsic("store", item, 1)
+        @intrinsic("discard", item)
+run
+""")
+    # The outer branch can settle bindings for the inner branch without
+    # constructing an instantiated body for the unselected inner branch.
+    verify(f"""to run:
+    whenever {live}:
+        @intrinsic("store", shared, 0)
+        whenever {dead}:
+            @intrinsic("store", item, 1)
+            @intrinsic("store", shared, item)
+        @intrinsic("discard", shared)
+run
+""")
+    # A later build can request the cached typed body for a constant call.
+    # Its unentered branch stays unmaterialized across that round trip.
+    select = f"""to get pick {{item}}:
+    whenever {dead}:
+        {bad}
+    @intrinsic("return", item)
+"""
+    verify(select + '@intrinsic("discard", pick @intrinsic("command line argument count"))\n')
+    verify(select + '@intrinsic("return", @intrinsic("subtract", pick 7, 7))\n')
+
+    # A branch reference can contribute the identity of an enclosing implicit
+    # binding, so a change in branch reachability cannot remove that reference.
+    verify(f"""to run:
+    whenever {dead}:
+        @intrinsic("store", item, 1)
+        {bad}
+    @intrinsic("discard", item)
+run
+""", success=False)
 
 
 def check_matcher_segment_reuse(root, build):

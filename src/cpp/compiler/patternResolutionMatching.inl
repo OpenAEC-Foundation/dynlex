@@ -894,10 +894,12 @@ bool resolvePatterns(ParseContext &context) {
 		// constraint has a concrete type.
 		emitDuplicatePatternWordWarnings(context);
 
+		deferExecutionUnits(context, *context.mainSection, *context.mainSection, globalReferences);
 		FailedMatchDependencies failedGlobalMatchDependencies;
 		for (int resolutionIteration = 0; resolutionIteration < context.options.maxResolutionIterations;
 			 resolutionIteration++) {
 			resolveReferences(context, globalReferences, false, true, failedGlobalMatchDependencies, nullptr, "global");
+			resumeGlobalDataBodies(context, globalReferences);
 			if (globalReferences.empty())
 				break;
 		}
@@ -986,7 +988,8 @@ bool resolvePatterns(ParseContext &context) {
 	// Expand and bind completed bodies. Pending bodies do both on demand.
 	context.sourceSyntaxResolutionComplete = true;
 	for (CodeLine *line : context.codeLines) {
-		if (line->expression.materialized() && !context.hasPendingBodyMatches(line->section))
+		if (line->expression.materialized() && !context.hasPendingBodyMatches(line->section) &&
+			!context.hasPendingExecutionMatches(line->section))
 			expandExpression(line->expression, line->section);
 	}
 	materializeVariableGroups(context);

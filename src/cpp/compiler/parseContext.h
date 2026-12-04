@@ -147,11 +147,17 @@ struct ParseContext {
 	std::function<void(Section *)> demandBodyResolution;
 	// Cold body syntax stays pending until an inference consumer needs the body.
 	std::unordered_map<const Section *, std::list<PatternReference *>> pendingBodyMatches;
+	std::unordered_map<const Section *, std::list<PatternReference *>> pendingExecutionMatches;
+	std::unordered_map<const Section *, size_t> pendingExecutionMatchCounts;
 	std::unordered_map<const Section *, std::vector<Diagnostic>> failedBodyMatches;
 	std::function<void(const Section &)> publishMatchedBody;
 	bool matchingBodyOnDemand = false;
 	bool hasPendingBodyMatches(const Section *scope) const;
 	bool matchBodyOnDemand(Section *body);
+	bool hasPendingExecutionMatches(const Section *scope) const;
+	bool hasIncompleteMatching(const Section *owner) const;
+	bool matchExecutionOnDemand(Section *section);
+	void materializeExecutionBody(InstantiatedSectionBody &body);
 	std::function<std::optional<std::vector<PatternDefinition *>>(CodeLine *)> deferredHeaderDefinitions;
 	std::function<void(PatternReference *)> restoredBodyReference;
 	std::function<void(PatternDefinition &)> demandBodiesForDefinition;

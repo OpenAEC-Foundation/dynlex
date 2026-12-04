@@ -49,6 +49,8 @@ bool validateFunctionCaptures(ParseContext &context, Section *function, const Va
 		read(body, ValidationRead::Children);
 	});
 	for (VariableReference *reference : references) {
+		if (context.hasPendingExecutionMatches(reference->range.section()))
+			continue;
 		if (hooks.work)
 			hooks.work->referencesVisited++;
 		requireCompilerInvariant(reference && reference->range.line, "function body has an invalid variable reference");

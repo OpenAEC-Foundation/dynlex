@@ -50,6 +50,8 @@ static bool bodyCanWaitForInference(Section &owner, bool checkProjectSources, co
 	});
 }
 
+static bool requiresCompleteProjectSourceCheck(const ParseContext &context, const lsp::SourceFile &source);
+
 static void deferOrdinaryBodyMatches(
 	ParseContext &context, std::list<PatternReference *> &references,
 	const std::unordered_set<PatternReference *> &declarationIndependent
@@ -61,8 +63,7 @@ static void deferOrdinaryBodyMatches(
 	auto requiresCompleteCheck = [&](const lsp::SourceFile *source) {
 		auto [check, inserted] = projectSources.try_emplace(source);
 		if (inserted)
-			check->second = source->canonicalPath == context.mainSourceFile->canonicalPath ||
-							(!source->isInternal && !isInstalledPackageSource(source->canonicalPath));
+			check->second = requiresCompleteProjectSourceCheck(context, *source);
 		return check->second;
 	};
 	std::unordered_map<Section *, bool> eligible;
@@ -89,6 +90,21 @@ static bool resolveBodyMatches(ParseContext &context, std::list<PatternReference
 		emitUnresolvedPatternReference(context, reference);
 	return references.empty();
 }
+
+static bool retainMatchFailure(ParseContext &context, Section *scope, size_t firstDiagnostic) {
+	auto &failure = context.failedBodyMatches[scope];
+	for (size_t index = firstDiagnostic; index < context.diagnostics.size(); index++)
+		if (context.diagnostics[index].level == Diagnostic::Level::Error)
+			failure.push_back(std::move(context.diagnostics[index]));
+	context.diagnostics.resize(firstDiagnostic);
+	requireCompilerInvariant(!failure.empty(), "deferred matching failed without a diagnostic");
+	std::ranges::stable_sort(failure, {}, [](const Diagnostic &diagnostic) {
+		return std::pair(diagnostic.range.line->mergedLineIndex, diagnostic.range.start());
+	});
+	return false;
+}
+
+#include "patternResolutionExecutionDemand.inl"
 
 // Data and receiver sections are prepared before inference. Their headers are
 // resolved eagerly, so they can identify owners that need their full bodies.
@@ -126,28 +142,16 @@ bool ParseContext::matchBodyOnDemand(Section *body) {
 	size_t firstDiagnostic = diagnostics.size();
 	auto retainFailure = [&]() {
 		pendingBodyMatches.erase(body);
-		auto &failure = failedBodyMatches[body];
-		for (size_t index = firstDiagnostic; index < diagnostics.size(); index++)
-			if (diagnostics[index].level == Diagnostic::Level::Error)
-				failure.push_back(std::move(diagnostics[index]));
-		diagnostics.resize(firstDiagnostic);
-		requireCompilerInvariant(!failure.empty(), "body resolution failed without an error diagnostic");
-		return false;
+		return retainMatchFailure(*this, body, firstDiagnostic);
 	};
-	bodyReferencesMatchedOnDemand += pending->second.size();
 	bool matched;
 	{
 		llvm::SaveAndRestore<bool> matching(matchingBodyOnDemand, true);
-		matched = resolveBodyMatches(*this, pending->second);
+		matched = resolveExecutionMatches(*this, *body, *body, pending->second);
 	}
 	if (!matched)
 		return retainFailure();
-	body->forEachExecutionSection([&](Section *section) {
-		for (CodeLine *line : section->codeLines)
-			if (line->expression.materialized())
-				expandExpression(line->expression, section);
-		return true;
-	});
+	expandMatchedExecutionScopes(*this, *body);
 	pendingBodyMatches.erase(body);
 	materializeVariableGroups(*this, body);
 	for (const auto &[observer, publish] : bodyBindingObservers) {

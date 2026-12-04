@@ -29,7 +29,7 @@ class InferenceBodyWriter {
 				bodyRecords.push_back(
 					Json::array(
 						{sources.section(value->sourceSection), body(value->parentBody), scope(value->storageScope),
-						 std::move(lines), std::move(children)}
+						 std::move(lines), std::move(children), value->awaitingExecutionMatches}
 					)
 				);
 			}

@@ -604,39 +604,7 @@ static void resetSectionLocalVariableTypes(Section *section) {
 	}
 }
 
-struct ScopedSectionLocalVariableState {
-	struct Entry {
-		Variable *variable;
-		DataType type;
-		Range typeOriginRange;
-		std::string typeOriginFloatLiteralReplacement;
-	};
-	std::vector<Entry> entries;
-
-	explicit ScopedSectionLocalVariableState(ParseContext &context, Section *section) {
-		if (context.demandBodyResolution)
-			context.demandBodyResolution(section);
-		section->forEachExecutionSection([&](Section *current) {
-			for (const auto &[name, variable] : current->variables) {
-				(void)name;
-				if (!variable || variable->isGlobal)
-					continue;
-				entries.push_back(
-					{variable, variable->type, variable->typeOriginRange, variable->typeOriginFloatLiteralReplacement}
-				);
-			}
-			return true;
-		});
-	}
-
-	~ScopedSectionLocalVariableState() {
-		for (const Entry &entry : entries) {
-			entry.variable->type = entry.type;
-			entry.variable->typeOriginRange = entry.typeOriginRange;
-			entry.variable->typeOriginFloatLiteralReplacement = entry.typeOriginFloatLiteralReplacement;
-		}
-	}
-};
+#include "local_variable_inference.inl"
 
 static DefinitionPatternElement *
 findParameterElement(std::vector<DefinitionPatternElement> &elements, const std::string &parameterName) {
@@ -950,33 +918,6 @@ static DataType ensureExpressionTypeWithCurrentGrouping(
 	Expression *&expr, InferenceContext &context, const BindingFrameStack &bindingFrameStack
 ) {
 	return requestKnownOrInferExpressionType(expr, context, bindingFrameStack, true);
-}
-
-static bool validateLocalVariableTypes(Section *section, InstantiatedSectionBody &body, InferenceContext &context) {
-	return section->forEachExecutionSection([&](Section *current) {
-		for (const auto &[name, variable] : current->variables) {
-			if (variable->type.isDeduced())
-				continue;
-			Expression *statement = variable->definition->range.line->expression;
-			// An omitted capture has no executable declaration. Unreachable
-			// branches likewise need no storage or runtime type.
-			if (!statement)
-				continue;
-			Expression *inferred = body.findCloneOf(statement);
-			requireCompilerInvariant(inferred, "local variable declaration is missing from its instantiated body");
-			if (!inferred->executionFallsThrough.has_value())
-				continue;
-			context.fail(
-				Diagnostic(
-					context.parseContext, Diagnostic::Level::Error, "variable has no type", variable->definition->range, "name",
-					name
-				),
-				1, false
-			);
-			return false;
-		}
-		return true;
-	});
 }
 
 #include "callback_type_inference.inl"

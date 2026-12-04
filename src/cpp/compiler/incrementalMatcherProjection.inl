@@ -286,7 +286,9 @@ struct InitialMatcherProjection {
 		Json &product, const Owner &owner, const Json &expanded, const std::map<const Section *, std::string> &paths,
 		IncrementalMatcherCache &matcherCache
 	) {
-		if (owner.demandEligible) {
+		if (owner.demandEligible && std::ranges::all_of(owner.references, [](const PatternReference *reference) {
+				return reference->resolved;
+			})) {
 			std::vector<std::pair<size_t, PatternReference *>> references;
 			for (size_t index = 0; index < owner.references.size(); index++)
 				references.emplace_back(index, owner.references[index]);

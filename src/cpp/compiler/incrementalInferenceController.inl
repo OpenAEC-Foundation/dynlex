@@ -134,7 +134,8 @@ class IncrementalInferenceController {
 						owner.get<std::string>(), nativePrevious->at("function_instantiations").at(name).get<std::string>()
 					);
 		nativeBodies = native;
-		bool rootInputsUnchanged = nativePrevious == &previous && compatibleFunctionProjection(prior, projection) &&
+		bool rootInputsUnchanged = nativePrevious == &previous && !context.hasIncompleteMatching(context.mainSection) &&
+								   compatibleFunctionProjection(prior, projection) &&
 								   prior.at("declarations") == projection.at("declarations") &&
 								   prior.at("initial_matcher_tree") == projection.at("initial_matcher_tree") &&
 								   prior.at("final_matcher_tree") == projection.at("final_matcher_tree") &&

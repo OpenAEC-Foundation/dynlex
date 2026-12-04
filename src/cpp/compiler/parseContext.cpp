@@ -389,12 +389,13 @@ std::shared_ptr<InstantiatedSectionBody> ParseContext::cloneSectionBody(
 	body->storageScope = storageScope ? std::move(storageScope) : std::make_shared<VariableStorageScope>();
 	body->parentBody = parentBody;
 	body->expressions = createExpressionStorage();
-	body->lineExpressions.reserve(section->codeLines.size());
-	for (CodeLine *line : section->codeLines) {
-		body->lineExpressions.push_back(cloneExpressionTreeImpl(
-			*body->expressions, line ? line->expression : nullptr, preserveInferenceMetadata, body.get()
-		));
-	}
+	body->awaitingExecutionMatches = hasPendingExecutionMatches(section);
+	body->lineExpressions.resize(section->codeLines.size());
+	if (!body->awaitingExecutionMatches)
+		for (size_t index = 0; index < section->codeLines.size(); index++)
+			body->lineExpressions[index] = cloneExpressionTreeImpl(
+				*body->expressions, section->codeLines[index]->expression, preserveInferenceMetadata, body.get()
+			);
 	sourceBodyExpressionsCloned += body->expressions->expressions.size();
 	sourceBodyCloneMilliseconds +=
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cloneStarted).count();
@@ -402,6 +403,18 @@ std::shared_ptr<InstantiatedSectionBody> ParseContext::cloneSectionBody(
 	for (Section *child : section->children)
 		body->childBodies.push_back(cloneSectionBody(child, preserveInferenceMetadata, body.get(), body->storageScope));
 	return body;
+}
+
+void ParseContext::materializeExecutionBody(InstantiatedSectionBody &body) {
+	if (!body.awaitingExecutionMatches)
+		return;
+	requireCompilerInvariant(
+		!hasPendingExecutionMatches(body.sourceSection), "execution body cloned before its syntax matched"
+	);
+	for (size_t index = 0; index < body.lineExpressions.size(); index++)
+		body.lineExpressions[index] =
+			cloneExpressionTreeImpl(*body.expressions, body.sourceSection->codeLines[index]->expression, false, &body);
+	body.awaitingExecutionMatches = false;
 }
 
 std::shared_ptr<const VariableStorageScope>

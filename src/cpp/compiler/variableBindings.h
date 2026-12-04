@@ -45,3 +45,4 @@ Section *variableBindingDomain(const ParseContext &context, const VariableRefere
 void registerUnresolvedVariableReference(ParseContext &context, VariableReference &reference);
 void removeUnresolvedVariableReference(ParseContext &context, VariableReference &reference);
 void materializeVariableGroups(ParseContext &context, Section *domain = nullptr);
+void materializeIndependentExecutionBindings(ParseContext &context, Section *region);

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -215,6 +216,7 @@ void materializeVariableGroups(ParseContext &context, Section *selectedDomain) {
 				if (hooks)
 					hooks->work.referenceVisits++;
 				if (!context.hasPendingBodyMatches(reference->range.section()) &&
+					!context.hasPendingExecutionMatches(reference->range.section()) &&
 					(!context.deferredBodyResolution || !context.deferredBodyResolution(reference->range.section())))
 					references.push_back(reference);
 			}
@@ -269,5 +271,38 @@ void materializeVariableGroups(ParseContext &context, Section *selectedDomain) {
 		hooks->complete(selectedDomain);
 		hooks->work.milliseconds +=
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	}
+}
+
+void materializeIndependentExecutionBindings(ParseContext &context, Section *region) {
+	std::set<std::string> names;
+	region->forEachExecutionSection([&](Section *scope) {
+		if (!context.hasPendingExecutionMatches(scope))
+			for (const auto &[name, _] : scope->variableReferences)
+				names.insert(name);
+		return true;
+	});
+	for (const std::string &name : names) {
+		auto available = context.unresolvedVariableReferences.find(name);
+		if (available == context.unresolvedVariableReferences.end())
+			continue;
+		std::vector<VariableReference *> references;
+		for (VariableReference *reference : available->second) {
+			Section *scope = reference->range.section();
+			if ((scope == region || scope->isDescendantOf(region)) && !context.hasPendingExecutionMatches(scope))
+				references.push_back(reference);
+		}
+		if (references.empty())
+			continue;
+		std::stable_sort(references.begin(), references.end(), [](const auto *left, const auto *right) {
+			return variableReferenceSourcePosition(left) < variableReferenceSourcePosition(right);
+		});
+		Section *domain = variableBindingDomain(context, *references.front());
+		for (VariableBindingGroup &group : evaluateBindings({name, domain, false, std::move(references)})) {
+			requireCompilerInvariant(
+				group.owner == region || group.owner->isDescendantOf(region), "independent execution binding escaped its region"
+			);
+			materializeVariableGroup(name, group.owner, group.references, false, group.definition);
+		}
 	}
 }

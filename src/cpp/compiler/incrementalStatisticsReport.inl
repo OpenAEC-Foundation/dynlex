@@ -272,6 +272,12 @@ template <typename Statistics> void emitIncrementalStatistics(const ParseContext
 					  {"body_resolution_match_computations", context.bodyResolutionMatchComputations},
 					  {"body_references_deferred_to_inference", context.bodyReferencesDeferredToInference},
 					  {"body_references_matched_on_demand", context.bodyReferencesMatchedOnDemand},
+					  {"execution_references_left_unmatched", [&]() {
+						   size_t count = 0;
+						   for (const auto &[_, references] : context.pendingExecutionMatches)
+							   count += references.size();
+						   return count;
+					   }()},
 					  {"variable_like_count_references_scanned", context.variableLikeCountReferencesScanned},
 					  {"variable_like_count_units_reused", context.variableLikeCountUnitsReused},
 					  {"resolution_setup_ms", context.resolutionSetupMilliseconds},

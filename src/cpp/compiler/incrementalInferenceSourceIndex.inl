@@ -10,13 +10,13 @@ class InferenceSourceIndex {
 		: context(context), paths(paths), sections(sections), statistics(statistics) {
 		auto start = Clock::now();
 		for (const auto &[_, section] : sections)
-			if (!context.hasPendingBodyMatches(section) && std::ranges::any_of(section->codeLines, [](const CodeLine *line) {
+			if (!context.hasPendingBodyMatches(section) && !context.hasPendingExecutionMatches(section) && std::ranges::any_of(section->codeLines, [](const CodeLine *line) {
 				return line->expression.materialized() != nullptr;
 			}))
 				indexScope(*section);
 		requireCompilerInvariant(!context.sourceExpressionPublished, "source expression index already has a publisher");
 		context.sourceExpressionPublished = [this](CodeLine *line, Expression *expression) {
-			if (this->context.hasPendingBodyMatches(line->section))
+			if (this->context.hasPendingBodyMatches(line->section) || this->context.hasPendingExecutionMatches(line->section))
 				return;
 			auto started = Clock::now();
 			size_t prior = nodes.size();
@@ -37,6 +37,8 @@ class InferenceSourceIndex {
 			auto started = Clock::now();
 			size_t prior = nodes.size();
 			auto visit = [&](auto &&self, Section &scope) -> void {
+				if (this->context.hasPendingExecutionMatches(&scope))
+					return;
 				for (CodeLine *line : scope.codeLines) {
 					if (Expression *expression = line->expression.materialized()) {
 						indexScope(scope);
@@ -120,6 +122,8 @@ class InferenceSourceIndex {
 		Section *scope = sections.at(path);
 		if (context.hasPendingBodyMatches(scope))
 			requireCompilerInvariant(context.matchBodyOnDemand(scope), "cached source expression has invalid syntax");
+		if (context.hasPendingExecutionMatches(scope))
+			requireCompilerInvariant(context.matchExecutionOnDemand(scope), "cached source expression has invalid execution syntax");
 		if (!indexedScopes.contains(scope)) {
 			auto started = Clock::now();
 			size_t prior = nodes.size();
@@ -173,7 +177,7 @@ class InferenceSourceIndex {
 		scopeRootStarts.emplace(&section, roots.size());
 		const std::string &path = paths.at(&section);
 		std::unordered_map<std::string, size_t> occurrences;
-		bool pending = context.hasPendingBodyMatches(&section);
+		bool pending = context.hasPendingBodyMatches(&section) || context.hasPendingExecutionMatches(&section);
 		for (CodeLine *line : section.codeLines)
 			if (line->expression) {
 				std::string text = digest(line->rightTrimmedText);

@@ -51,6 +51,8 @@ class InferenceBodySources {
 		Section *owner = section(value.at(0));
 		if (context.hasPendingBodyMatches(owner))
 			requireCompilerInvariant(context.matchBodyOnDemand(owner), "cached source declaration has invalid syntax");
+		if (context.hasPendingExecutionMatches(owner))
+			requireCompilerInvariant(context.matchExecutionOnDemand(owner), "cached source declaration has invalid execution syntax");
 		if (context.demandBodyResolution)
 			context.demandBodyResolution(owner);
 		return owner->variableDefinitions.at(value.at(1).get<std::string>());

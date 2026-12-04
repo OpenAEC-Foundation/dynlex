@@ -44,6 +44,7 @@ struct InstantiatedSectionBody : std::enable_shared_from_this<InstantiatedSectio
 	InstantiatedSectionBody *parentBody{};
 	std::vector<Expression *> lineExpressions;
 	std::vector<std::shared_ptr<InstantiatedSectionBody>> childBodies;
+	bool awaitingExecutionMatches = false;
 
 	Expression *&lineExpression(size_t index);
 	InstantiatedSectionBody *bodyForChild(Section *child) const;

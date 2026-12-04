@@ -18,6 +18,13 @@ static bool inferSectionLineRange(
 	bool stabilizeLoop = true
 ) {
 	requireCompilerInvariant(!body || body->sourceSection == section, "active instantiated body does not match section");
+	if (!context.parseContext.matchExecutionOnDemand(section)) {
+		context.fail(context.parseContext.failedBodyMatches.at(section).front(), 2, false);
+		context.typesValid = false;
+		return false;
+	}
+	if (body && body->awaitingExecutionMatches)
+		context.parseContext.materializeExecutionBody(*body);
 	InstantiatedSectionBody *savedInstantiatedBody = context.currentInstantiatedSectionBody;
 	context.currentInstantiatedSectionBody = body;
 	InferenceContext::DependencyOwner dependencyOwner{

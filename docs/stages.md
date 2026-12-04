@@ -253,6 +253,16 @@ matcher and binding products only after the deferred work has completed.
 `body_references_deferred_to_inference` and
 `body_references_matched_on_demand` measure the scope of this work.
 
+The matcher can also leave statements inside independent execution sections
+pending while resolving their opening expressions. Inference requests the
+statements when it enters a reachable section, including a branch whose
+condition cannot be decided at compile time. The selection uses the inferred
+section outcome, so custom section patterns backed by the same intrinsics
+behave like the standard control flow. A section remains eager when its
+bindings may affect an enclosing scope. Complete source checks remain eager
+throughout the requested source. `execution_references_left_unmatched` counts
+references still pending inside execution sections at the end of the build.
+
 Named data-body fields become section patterns whose visibility is limited to their
 owning section calls. A declared data name is indexed before expression expansion, so
 multiword names and forward references use the normal variable matcher. After matching,

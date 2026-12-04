@@ -36,6 +36,7 @@ class InferenceBodyReader {
 				result.lineExpressions.push_back(expression(line));
 			for (const Json &child : item.at(4))
 				result.childBodies.push_back(body(child));
+			result.awaitingExecutionMatches = item.at(5).get<bool>();
 		}
 		for (size_t index = 0; index < expressions.size(); index++) {
 			using Field = InferenceBodyExpressionField;
