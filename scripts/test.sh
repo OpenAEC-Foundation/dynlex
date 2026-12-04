@@ -195,7 +195,7 @@ run_auxiliary_test() {
     local test_name="$1"
     local test_suite=integration
     case "$test_name" in
-    elf_binary_guard|dl_file_discovery|fixture_compile_budget|fixture_runner|process_runner_contracts|required_focus|suite_groups|diagnostic_expectations|process_error_mode|dependency_installer|runtime_feature_macros|embedded_directory|project_version|llvm_toolchain|build_arguments|entrypoint_checker|numeric_literals|class_layout|compiler_identity|storage_scope_index|incremental_compilation|incremental_required_schedule|incremental_cache_entries|data_declaration_cache|data_declaration_schedule|cache_codec|import_root_consistency|pattern_precedence|associative_grouping|compiler_stack|nested_timeout|timeout_output|project_package_imports|project_package_manager|benchmark_staging)
+    elf_binary_guard|dl_file_discovery|fixture_compile_budget|fixture_runner|process_runner_contracts|required_focus|suite_groups|diagnostic_expectations|process_error_mode|dependency_installer|runtime_feature_macros|embedded_directory|project_version|llvm_toolchain|build_arguments|entrypoint_checker|numeric_literals|class_layout|compiler_identity|storage_scope_index|incremental_compilation|incremental_required_schedule|incremental_cache_entries|data_declaration_cache|data_declaration_schedule|cache_codec|import_root_consistency|pattern_precedence|associative_grouping|compiler_stack|nested_timeout|timeout_output|project_package_imports|project_package_manager|benchmark_staging|dap_restart)
         test_suite=required ;;
     incremental_regression_base|incremental_regression_dependencies|incremental_regression_native)
         test_suite=compiler-regressions ;;
@@ -377,6 +377,9 @@ run_auxiliary_test "shader_integer_semantics" 30 python3 -B "$SCRIPT_DIR/test_sh
 run_auxiliary_test "shader_derivatives" 30 python3 -B "$SCRIPT_DIR/test_shader_derivatives.py" "$COMPILER"
 run_auxiliary_test "command_line_source" 120 python3 -B "$SCRIPT_DIR/test_command_line.py" "$COMPILER"
 run_auxiliary_test "debug_info" 10 python3 -B "$SCRIPT_DIR/test_debug_info.py" "$COMPILER"
+if [[ "$suite" == required && "$(uname -s)" == Linux ]] && command -v gdb >/dev/null 2>&1; then
+    run_auxiliary_test "dap_restart" 20 python3 -B "$SCRIPT_DIR/test_dap_restart.py" "$COMPILER"
+fi
 run_auxiliary_test "native_platform_targets" 30 python3 -B "$SCRIPT_DIR/test_native_platform_targets.py" "$PROJECT_DIR" "$COMPILER"
 run_auxiliary_test "nested_operand_grouping" 30 python3 -B "$SCRIPT_DIR/test_nested_operand_grouping.py" "$PROJECT_DIR" "$COMPILER"
 run_auxiliary_test "string_literal_boundaries" 10 python3 -B "$SCRIPT_DIR/test_string_literal_boundaries.py" "$PROJECT_DIR" "$COMPILER"

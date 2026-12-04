@@ -30,6 +30,7 @@ failed=0
         "numeric_literals": ("required",),
         "class_layout": ("required",),
         "compiler_identity": ("required",),
+        "dap_restart": ("required",),
         "storage_scope_index": ("required",),
         "fixture_runner": ("required",),
         "process_runner_contracts": ("required",),

@@ -1,11 +1,10 @@
 #pragma once
 #include "miRecord.h"
-#include <atomic>
 #include <condition_variable>
-#include <functional>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <sys/types.h>
 #include <unordered_map>
 
@@ -36,9 +35,7 @@ class GdbMI {
 	void deliverResult(const MiRecord &record);
 
 	// Terminate GDB subprocess
-	void terminate();
-
-	bool isRunning() const { return pid > 0; }
+	bool terminate();
 
   private:
 	pid_t pid = -1;
@@ -50,10 +47,10 @@ class GdbMI {
 	std::mutex resultMutex;
 	std::condition_variable resultCV;
 	std::unordered_map<int, MiRecord> pendingResults;
-	std::atomic<bool> shuttingDown{false};
+	bool readerClosed = false;
 
 	// Read a single line from GDB (blocks)
-	std::string readLine();
+	bool readLine(std::string &line);
 
 	// Parse an MI output line into a record
 	MiRecord parseLine(const std::string &line);

@@ -18,8 +18,7 @@ class DebuggerAdapter {
 	virtual bool readRecord(MiRecord &record) = 0;
 	virtual MiRecord sendAndWait(const std::string &command) = 0;
 	virtual void deliverResult(const MiRecord &record) = 0;
-	virtual void terminate() = 0;
-	virtual bool isRunning() const = 0;
+	virtual bool terminate() = 0;
 };
 
 std::unique_ptr<DebuggerAdapter> createDebuggerAdapter();

@@ -1099,6 +1099,13 @@ Program optimization defaults to `-O2` for all compilation entry points. Explici
 optimization flags override that default; `-g` selects debug information without
 changing optimization, while DAP compilation explicitly requests `-O0`.
 
+A DAP restart compiles the saved source while GDB stops the old program. The
+compiler output and the executable loaded by GDB have separate paths so the
+linker can work without modifying the running image. The adapter reloads symbols
+in the existing GDB session after the old program exits and compilation succeeds.
+A compile error leaves the session available for another restart. Disconnect
+waits for GDB to finish shutting down before acknowledging the request.
+
 We already know which patterns call which instantiations, the type of every variable, etc. But now, we branch off into compilation target: browser, machine code, SPIR-V, etc.
 
 Conditional alternatives nest on the previous condition's false edge. Each `else if`

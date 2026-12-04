@@ -4,6 +4,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/Program.h"
 #include <cstring>
 #include <filesystem>
@@ -15,17 +16,75 @@
 
 namespace dap {
 
+namespace {
+
+std::string miError(const MiRecord &result, std::string fallback) { return result.values.value("msg", std::move(fallback)); }
+
+class DebugCompilation {
+  public:
+	DebugCompilation(
+		const std::string &compiler, const std::string &source, const std::string &output, std::string_view checkMode
+	) {
+		if (compiler.empty()) {
+			error = "Failed to find the DynLex compiler executable";
+			return;
+		}
+		if (auto ec = llvm::sys::fs::createTemporaryFile("dynlex_dap_stdout", "log", stdoutPath)) {
+			error = "Failed to create compiler stdout log: " + ec.message();
+			return;
+		}
+		stdoutCleanup.setFile(stdoutPath);
+		if (auto ec = llvm::sys::fs::createTemporaryFile("dynlex_dap_stderr", "log", stderrPath)) {
+			error = "Failed to create compiler stderr log: " + ec.message();
+			return;
+		}
+		stderrCleanup.setFile(stderrPath);
+
+		const std::string checkArg = "--check=" + std::string(checkMode);
+		std::vector<llvm::StringRef> arguments = {compiler, source, "-g", "-O0", checkArg, "-o", output};
+		std::vector<std::optional<llvm::StringRef>> redirects = {
+			std::nullopt,
+			llvm::StringRef(stdoutPath),
+			llvm::StringRef(stderrPath),
+		};
+		bool executionFailed = false;
+		process = llvm::sys::ExecuteNoWait(compiler, arguments, std::nullopt, redirects, 0, &error, &executionFailed);
+		if (executionFailed && error.empty())
+			error = "Failed to start the DynLex compiler";
+	}
+
+	std::string wait() {
+		if (!error.empty())
+			return error;
+		auto result = llvm::sys::Wait(process, std::nullopt, &error);
+		if (!error.empty())
+			return error;
+		if (result.ReturnCode == 0)
+			return {};
+
+		auto readLog = [](llvm::StringRef path) {
+			std::ifstream file(path.str(), std::ios::binary);
+			return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+		};
+		std::string diagnostics = readLog(stdoutPath) + readLog(stderrPath);
+		return diagnostics.empty() ? "Compiler exited with status " + std::to_string(result.ReturnCode) : diagnostics;
+	}
+
+  private:
+	llvm::SmallString<128> stdoutPath;
+	llvm::SmallString<128> stderrPath;
+	llvm::FileRemover stdoutCleanup;
+	llvm::FileRemover stderrCleanup;
+	llvm::sys::ProcessInfo process;
+	std::string error;
+};
+
+} // namespace
+
 DapServer::DapServer(std::unique_ptr<lsp::Transport> transport, std::string executablePath)
 	: transport(std::move(transport)), debugger(createDebuggerAdapter()), executablePath(std::move(executablePath)) {}
 
-DapServer::~DapServer() {
-	running = false;
-	if (debugger)
-		debugger->terminate();
-	if (gdbReaderThread.joinable()) {
-		gdbReaderThread.join();
-	}
-}
+DapServer::~DapServer() { closeSession(); }
 
 void DapServer::run() {
 	running = true;
@@ -44,12 +103,7 @@ void DapServer::run() {
 		}
 	}
 
-	running = false;
-	if (debugger)
-		debugger->terminate();
-	if (gdbReaderThread.joinable()) {
-		gdbReaderThread.join();
-	}
+	closeSession();
 }
 
 // --- Message I/O (Content-Length framing, same as LSP) ---
@@ -103,11 +157,12 @@ std::string DapServer::readMessage() {
 	return body;
 }
 
-void DapServer::sendJson(const Json &msg) {
+void DapServer::sendJson(Json msg) {
 	std::lock_guard<std::mutex> lock(writeMutex);
 	if (!transport || !transport->isConnected())
 		return;
 
+	msg["seq"] = seq++;
 	std::string body = msg.dump();
 	std::string header = "Content-Length: " + std::to_string(body.length()) + "\r\n\r\n";
 	std::string full = header + body;
@@ -123,28 +178,25 @@ void DapServer::sendJson(const Json &msg) {
 
 void DapServer::sendResponse(int requestSeq, const std::string &command, const Json &body) {
 	Json response = {
-		{"seq", seq++},	   {"type", "response"}, {"request_seq", requestSeq},
-		{"success", true}, {"command", command}, {"body", body},
+		{"type", "response"}, {"request_seq", requestSeq}, {"success", true}, {"command", command}, {"body", body},
 	};
-	sendJson(response);
+	sendJson(std::move(response));
 }
 
 void DapServer::sendErrorResponse(int requestSeq, const std::string &command, const std::string &message) {
 	Json response = {
-		{"seq", seq++},		{"type", "response"}, {"request_seq", requestSeq},
-		{"success", false}, {"command", command}, {"message", message},
+		{"type", "response"}, {"request_seq", requestSeq}, {"success", false}, {"command", command}, {"message", message},
 	};
-	sendJson(response);
+	sendJson(std::move(response));
 }
 
 void DapServer::sendEvent(const std::string &event, const Json &body) {
 	Json ev = {
-		{"seq", seq++},
 		{"type", "event"},
 		{"event", event},
 		{"body", body},
 	};
-	sendJson(ev);
+	sendJson(std::move(ev));
 }
 
 // --- Message dispatch ---
@@ -164,6 +216,8 @@ void DapServer::handleMessage(const Json &msg) {
 		handleInitialize(reqSeq, args);
 	else if (command == "launch")
 		handleLaunch(reqSeq, args);
+	else if (command == "restart")
+		handleRestart(reqSeq, args);
 	else if (command == "setBreakpoints")
 		handleSetBreakpoints(reqSeq, args);
 	else if (command == "setExceptionBreakpoints")
@@ -204,74 +258,135 @@ void DapServer::handleInitialize(int reqSeq, const Json & /*args*/) {
 }
 
 void DapServer::handleLaunch(int reqSeq, const Json &args) {
-	std::string program = args.value("program", "");
-	if (program.empty()) {
-		sendErrorResponse(reqSeq, "launch", "No 'program' specified in launch configuration");
+	if (gdbReaderThread.joinable()) {
+		sendErrorResponse(reqSeq, "launch", "This debug session has already been launched");
 		return;
 	}
+	if (std::string error = prepareProgram(args, false); !error.empty()) {
+		sendErrorResponse(reqSeq, "launch", error);
+		return;
+	}
+	sendResponse(reqSeq, "launch", Json::object());
+}
+
+void DapServer::handleRestart(int reqSeq, const Json &args) {
+	if (launchArguments.is_null() || !gdbReaderThread.joinable()) {
+		sendErrorResponse(reqSeq, "restart", "There is no launched program to restart");
+		return;
+	}
+	const Json requested = args.value("arguments", launchArguments);
+	std::string error = prepareProgram(requested, true);
+	if (error.empty())
+		error = startProgram();
+	if (!error.empty()) {
+		sendErrorResponse(reqSeq, "restart", error);
+		return;
+	}
+	sendResponse(reqSeq, "restart", Json::object());
+}
+
+std::string DapServer::prepareProgram(const Json &args, bool restart) {
+	std::string program = args.value("program", "");
+	if (program.empty())
+		return "No 'program' specified in launch configuration";
 
 	std::string_view checkMode = bodyCheckModeName(BodyCheckMode::Needed);
 	if (auto option = args.find("check"); option != args.end()) {
 		const auto *value = option->get_ptr<const std::string *>();
-		if (!value || !parseBodyCheckMode(*value)) {
-			sendErrorResponse(reqSeq, "launch", "Invalid 'check' setting. Expected needed, project, or all.");
-			return;
-		}
+		if (!value || !parseBodyCheckMode(*value))
+			return "Invalid 'check' setting. Expected needed, project, or all.";
 		checkMode = *value;
 	}
 
-	// Resolve to absolute path
+	if (!debugger->isSupported())
+		return debugger->unsupportedReason();
+
 	program = std::filesystem::absolute(program).string();
-
-	// Compile the .dl file
-	compiledBinary = program + ".debug_bin";
-	std::string compileErrors;
-	if (!compileDlFile(program, compiledBinary, checkMode, compileErrors)) {
-		std::string msg = "Compilation failed";
-		if (!compileErrors.empty()) {
-			msg += ":\n" + compileErrors;
-		}
-		sendErrorResponse(reqSeq, "launch", msg);
-		return;
-	}
-
-	// Launch GDB
-	if (!debugger || !debugger->isSupported()) {
-		std::string message = debugger ? debugger->unsupportedReason() : "Debugger adapter unavailable";
-		sendErrorResponse(reqSeq, "launch", message);
-		return;
-	}
-
-	std::string launchError;
-	if (!debugger->launch("gdb", launchError)) {
-		sendErrorResponse(reqSeq, "launch", launchError.empty() ? "Failed to launch GDB" : launchError);
-		return;
-	}
-
-	// Start the GDB reader thread — must be running before sendAndWait calls
-	// so it can deliver result records
-	gdbReaderThread = std::thread(&DapServer::gdbReaderLoop, this);
-
-	// Set working directory: use launch config's cwd, or default to the DAP server's cwd
-	// (VS Code sets the DAP adapter's cwd to the workspace root)
 	std::string cwd = args.value("cwd", "");
-	if (cwd.empty()) {
+	if (cwd.empty())
 		cwd = std::filesystem::current_path().string();
-	}
-	debugger->sendAndWait("environment-cd " + cwd);
 
-	// Load the binary
-	MiRecord result = debugger->sendAndWait("file-exec-and-symbols " + compiledBinary);
-	if (result.recordClass != "done") {
-		std::string msg = result.values.value("msg", "Failed to load binary");
-		sendErrorResponse(reqSeq, "launch", msg);
-		return;
+	std::string output = buildOutput;
+	llvm::FileRemover unusedOutput;
+	if (output.empty() || std::filesystem::path(output).parent_path() != std::filesystem::path(program).parent_path()) {
+		llvm::SmallString<256> unique;
+		if (auto ec = llvm::sys::fs::createUniqueFile(program + ".%%%%%%.debug_bin", unique))
+			return "Failed to create a debug build output: " + ec.message();
+		output = unique.str().str();
+		unusedOutput.setFile(output);
 	}
 
-	// Save launch options
+	// Start the compiler before waiting for the old program to exit. The compiler
+	// never writes the image GDB still has open.
+	stoppingInferior = restart;
+	imageReady = false;
+	DebugCompilation compilation(findSelfPath(), program, output, checkMode);
+	std::string stopError = restart ? stopProgram() : std::string();
+	std::string compileError = compilation.wait();
+	if (!stopError.empty())
+		return stopError;
+	if (!compileError.empty())
+		return "Compilation failed\n" + compileError;
+
+	if (!restart) {
+		std::string error;
+		if (!debugger->launch("gdb", error))
+			return error.empty() ? "Failed to launch GDB" : error;
+		// The reader delivers MI replies while the request thread waits for them.
+		gdbReaderThread = std::thread(&DapServer::gdbReaderLoop, this);
+		for (const char *setting : {"gdb-set mi-async on", "gdb-set confirm off"}) {
+			MiRecord reply = debugger->sendAndWait(setting);
+			if (reply.recordClass != "done")
+				return miError(reply, "Failed to configure GDB");
+		}
+	}
+
+	if (output != buildOutput) {
+		removeBuildFiles();
+		unusedOutput.releaseFile();
+		buildOutput = output;
+		debugImage = output + ".run.debug_bin";
+	}
+
+	// Recreate the image with a new inode so GDB can finish reading the old
+	// symbols through its existing handle while loading the replacement.
+	std::error_code fileError;
+	std::filesystem::remove(debugImage, fileError);
+	if (fileError)
+		return "Failed to remove the previous debug image: " + fileError.message();
+	std::filesystem::copy_file(buildOutput, debugImage, fileError);
+	if (fileError)
+		return "Failed to publish the debug image: " + fileError.message();
+
+	MiRecord directory = debugger->sendAndWait("environment-cd " + Json(cwd).dump());
+	if (directory.recordClass != "done")
+		return miError(directory, "Failed to set the program working directory");
+	MiRecord symbols = debugger->sendAndWait("file-exec-and-symbols " + Json(debugImage).dump());
+	if (symbols.recordClass != "done")
+		return miError(symbols, "Failed to load the debug image");
+
+	launchArguments = args;
 	stopOnEntry = args.value("stopOnEntry", false);
+	imageReady = true;
+	return {};
+}
 
-	sendResponse(reqSeq, "launch", Json::object());
+std::string DapServer::startProgram() {
+	if (!imageReady)
+		return "There is no debug image ready to run";
+	imageReady = false;
+	stoppingInferior = false;
+	MiRecord reply = debugger->sendAndWait(stopOnEntry ? "exec-run --start" : "exec-run");
+	return reply.recordClass == "running" ? std::string() : miError(reply, "Failed to run the debug image");
+}
+
+std::string DapServer::stopProgram() {
+	if (!inferiorAlive)
+		return {};
+	MiRecord reply = debugger->sendAndWait("interpreter-exec console \"kill\"");
+	// GDB reports thread-group-exited before acknowledging kill. The process
+	// may also have exited naturally just before GDB received the command.
+	return inferiorAlive ? miError(reply, "The old debugged process did not exit") : std::string();
 }
 
 void DapServer::handleSetBreakpoints(int reqSeq, const Json &args) {
@@ -297,7 +412,7 @@ void DapServer::handleSetBreakpoints(int reqSeq, const Json &args) {
 			int line = bp.value("line", 0);
 			std::string loc = sourcePath + ":" + std::to_string(line);
 
-			MiRecord result = debugger->sendAndWait("break-insert " + loc);
+			MiRecord result = debugger->sendAndWait("break-insert " + Json(loc).dump());
 
 			Breakpoint dapBp;
 			dapBp.id = static_cast<int>(breakpoints.size() + 1);
@@ -326,15 +441,11 @@ void DapServer::handleSetExceptionBreakpoints(int reqSeq, const Json & /*args*/)
 }
 
 void DapServer::handleConfigurationDone(int reqSeq, const Json & /*args*/) {
-	sendResponse(reqSeq, "configurationDone", Json::object());
-
-	// Set a temporary breakpoint on main if stopOnEntry is requested
-	if (stopOnEntry) {
-		debugger->sendAndWait("break-insert -t main");
+	if (std::string error = startProgram(); !error.empty()) {
+		sendErrorResponse(reqSeq, "configurationDone", error);
+		return;
 	}
-
-	// Start the program
-	debugger->send("exec-run");
+	sendResponse(reqSeq, "configurationDone", Json::object());
 }
 
 void DapServer::handleThreads(int reqSeq, const Json & /*args*/) {
@@ -448,24 +559,38 @@ void DapServer::handlePause(int reqSeq, const Json & /*args*/) {
 }
 
 void DapServer::handleDisconnect(int reqSeq, const Json & /*args*/) {
-	sendResponse(reqSeq, "disconnect", Json::object());
-	if (debugger)
-		debugger->terminate();
-	running = false;
+	if (closeSession())
+		sendResponse(reqSeq, "disconnect", Json::object());
+	else
+		sendErrorResponse(reqSeq, "disconnect", "GDB did not shut down cleanly");
+}
 
-	// Clean up compiled binary
-	if (!compiledBinary.empty()) {
-		std::filesystem::remove(compiledBinary);
+bool DapServer::closeSession() {
+	stoppingInferior = true;
+	running = false;
+	bool exited = debugger->terminate();
+	if (gdbReaderThread.joinable())
+		gdbReaderThread.join();
+	removeBuildFiles();
+	return exited;
+}
+
+void DapServer::removeBuildFiles() {
+	if (buildOutput.empty())
+		return;
+	for (const std::string &path : {debugImage, buildOutput, buildOutput + ".o"}) {
+		if (auto error = llvm::sys::fs::remove(path))
+			log("Failed to remove " + path + ": " + error.message());
 	}
+	debugImage.clear();
+	buildOutput.clear();
 }
 
 // --- GDB reader thread ---
 
 void DapServer::gdbReaderLoop() {
-	while (running && debugger && debugger->isRunning()) {
-		MiRecord record;
-		if (!debugger->readRecord(record))
-			break;
+	MiRecord record;
+	while (debugger->readRecord(record)) {
 		if (record.type == MiRecord::Prompt)
 			continue;
 		if (record.type == MiRecord::Result) {
@@ -477,7 +602,20 @@ void DapServer::gdbReaderLoop() {
 }
 
 void DapServer::handleGdbRecord(const MiRecord &record) {
-	if (record.type == MiRecord::ExecAsync) {
+	if (record.type == MiRecord::NotifyAsync) {
+		if (record.recordClass == "thread-group-started")
+			inferiorAlive = true;
+		else if (record.recordClass == "thread-group-exited")
+			inferiorAlive = false;
+		else if (running && (record.recordClass == "thread-created" || record.recordClass == "thread-exited")) {
+			int id = std::stoi(record.values.at("id").get<std::string>());
+			sendEvent("thread", {{"reason", record.recordClass == "thread-created" ? "started" : "exited"}, {"threadId", id}});
+		}
+		return;
+	}
+	if (!running)
+		return;
+	if (record.type == MiRecord::ExecAsync && !stoppingInferior) {
 		if (record.recordClass == "stopped") {
 			std::string reason = record.values.value("reason", "");
 
@@ -501,12 +639,11 @@ void DapServer::handleGdbRecord(const MiRecord &record) {
 				}
 
 				sendEvent(
-					"stopped",
-					{
-						{"reason", dapReason},
-						{"threadId", threadId},
-						{"allThreadsStopped", true},
-					}
+					"stopped", {
+								   {"reason", dapReason},
+								   {"threadId", threadId},
+								   {"allThreadsStopped", true},
+							   }
 				);
 			}
 		} else if (record.recordClass == "running") {
@@ -520,65 +657,6 @@ void DapServer::handleGdbRecord(const MiRecord &record) {
 }
 
 // --- Helpers ---
-
-bool DapServer::compileDlFile(
-	const std::string &dlFile, const std::string &outputPath, std::string_view checkMode, std::string &errorOutput
-) {
-	std::string selfPath = findSelfPath();
-	if (selfPath.empty()) {
-		log("Failed to find self executable path");
-		errorOutput = "Failed to find self executable path";
-		return false;
-	}
-
-	llvm::SmallString<128> stdoutPath;
-	llvm::SmallString<128> stderrPath;
-	if (std::error_code ec = llvm::sys::fs::createTemporaryFile("dynlex_dap_stdout", "log", stdoutPath)) {
-		errorOutput = "Failed to create temp stdout file: " + ec.message();
-		return false;
-	}
-	if (std::error_code ec = llvm::sys::fs::createTemporaryFile("dynlex_dap_stderr", "log", stderrPath)) {
-		llvm::sys::fs::remove(stdoutPath);
-		errorOutput = "Failed to create temp stderr file: " + ec.message();
-		return false;
-	}
-
-	const std::string outputArg = "-o" + outputPath;
-	const std::string checkArg = "--check=" + std::string(checkMode);
-	std::vector<llvm::StringRef> commandArgs = {selfPath, dlFile, "-g", "-O0", checkArg, outputArg};
-	std::vector<std::optional<llvm::StringRef>> redirects = {
-		std::nullopt,
-		llvm::StringRef(stdoutPath),
-		llvm::StringRef(stderrPath),
-	};
-
-	std::string executeError;
-	bool executionFailed = false;
-	int exitCode =
-		llvm::sys::ExecuteAndWait(selfPath, commandArgs, std::nullopt, redirects, 0, 0, &executeError, &executionFailed);
-
-	auto readFile = [](const std::string &path) {
-		std::ifstream file(path, std::ios::in | std::ios::binary);
-		if (!file)
-			return std::string{};
-		return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-	};
-
-	const std::string capturedOutput = readFile(std::string(stdoutPath)) + readFile(std::string(stderrPath));
-	llvm::sys::fs::remove(stdoutPath);
-	llvm::sys::fs::remove(stderrPath);
-
-	if (!executeError.empty()) {
-		errorOutput = executeError;
-		return false;
-	}
-	if (executionFailed || exitCode != 0) {
-		errorOutput = capturedOutput;
-		log("Compilation failed with exit code " + std::to_string(exitCode));
-		return false;
-	}
-	return true;
-}
 
 std::string DapServer::findSelfPath() const {
 	if (!executablePath.empty()) {

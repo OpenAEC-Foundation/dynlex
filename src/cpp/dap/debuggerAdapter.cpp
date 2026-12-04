@@ -23,8 +23,7 @@ class PosixGdbAdapter final : public DebuggerAdapter {
 	bool readRecord(MiRecord &record) override { return gdb.readRecord(record); }
 	MiRecord sendAndWait(const std::string &command) override { return gdb.sendAndWait(command); }
 	void deliverResult(const MiRecord &record) override { gdb.deliverResult(record); }
-	void terminate() override { gdb.terminate(); }
-	bool isRunning() const override { return gdb.isRunning(); }
+	bool terminate() override { return gdb.terminate(); }
 
   private:
 	GdbMI gdb;
@@ -50,8 +49,7 @@ class UnsupportedDebuggerAdapter final : public DebuggerAdapter {
 		return result;
 	}
 	void deliverResult(const MiRecord &) override {}
-	void terminate() override {}
-	bool isRunning() const override { return false; }
+	bool terminate() override { return true; }
 };
 #endif
 

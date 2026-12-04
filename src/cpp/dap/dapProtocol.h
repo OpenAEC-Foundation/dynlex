@@ -86,6 +86,7 @@ inline void to_json(Json &j, const Thread &t) { j = {{"id", t.id}, {"name", t.na
 // DAP Capabilities (returned from initialize)
 struct Capabilities {
 	bool supportsConfigurationDoneRequest = true;
+	bool supportsRestartRequest = true;
 	bool supportsFunctionBreakpoints = false;
 	bool supportsConditionalBreakpoints = false;
 	bool supportsEvaluateForHovers = false;
@@ -97,6 +98,7 @@ struct Capabilities {
 inline void to_json(Json &j, const Capabilities &c) {
 	j = {
 		{"supportsConfigurationDoneRequest", c.supportsConfigurationDoneRequest},
+		{"supportsRestartRequest", c.supportsRestartRequest},
 		{"supportsFunctionBreakpoints", c.supportsFunctionBreakpoints},
 		{"supportsConditionalBreakpoints", c.supportsConditionalBreakpoints},
 		{"supportsEvaluateForHovers", c.supportsEvaluateForHovers},

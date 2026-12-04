@@ -33,8 +33,13 @@ class DapServer {
 	// Breakpoint tracking: source path -> list of GDB breakpoint numbers
 	std::unordered_map<std::string, std::vector<int>> breakpointsByFile;
 
-	// The compiled output binary path
-	std::string compiledBinary;
+	// The linker writes buildOutput while GDB still has debugImage open.
+	std::string buildOutput;
+	std::string debugImage;
+	Json launchArguments;
+	std::atomic<bool> inferiorAlive{false};
+	std::atomic<bool> stoppingInferior{false};
+	bool imageReady = false;
 
 	// Launch options
 	bool stopOnEntry = false;
@@ -45,7 +50,7 @@ class DapServer {
 
 	// Message I/O (Content-Length framing, same as LSP)
 	std::string readMessage();
-	void sendJson(const Json &msg);
+	void sendJson(Json msg);
 	void sendResponse(int requestSeq, const std::string &command, const Json &body);
 	void sendErrorResponse(int requestSeq, const std::string &command, const std::string &message);
 	void sendEvent(const std::string &event, const Json &body = Json::object());
@@ -56,6 +61,7 @@ class DapServer {
 	// DAP request handlers
 	void handleInitialize(int seq, const Json &args);
 	void handleLaunch(int seq, const Json &args);
+	void handleRestart(int seq, const Json &args);
 	void handleSetBreakpoints(int seq, const Json &args);
 	void handleSetExceptionBreakpoints(int seq, const Json &args);
 	void handleConfigurationDone(int seq, const Json &args);
@@ -75,9 +81,11 @@ class DapServer {
 	void handleGdbRecord(const MiRecord &record);
 
 	// Helpers
-	bool compileDlFile(
-		const std::string &dlFile, const std::string &outputPath, std::string_view checkMode, std::string &errorOutput
-	);
+	std::string prepareProgram(const Json &args, bool restart);
+	std::string startProgram();
+	std::string stopProgram();
+	bool closeSession();
+	void removeBuildFiles();
 	std::string findSelfPath() const;
 	std::string demangleFunctionName(const std::string &mangled);
 
