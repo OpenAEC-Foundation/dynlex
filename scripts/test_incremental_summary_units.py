@@ -45,7 +45,7 @@ def check_summary_unit_reuse(root, build):
     edited = build(entry=main)
     assert edited[2] == b"2 10 11 12 13\n" and edited[0]["root_execution_reused"]
     assert edited[0]["inference_summary_units_loaded"] == 1, "a leaf edit expanded unrelated inference summaries"
-    assert edited[0]["inference_summary_units_encoded"] == 1, "a leaf edit re-encoded unrelated inference summaries"
+    assert edited[0]["inference_summary_units_encoded"] == 0, "a body-only edit re-encoded its unchanged inference summary"
     assert edited[0]["inference_summary_units_written"] == 0
     assert identities == {path: (path.stat().st_ino, path.read_bytes()) for path in records}, \
         "an unchanged inference interface rewrote its immutable summary record"

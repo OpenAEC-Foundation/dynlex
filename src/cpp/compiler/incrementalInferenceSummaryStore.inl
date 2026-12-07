@@ -7,7 +7,7 @@ class InferenceSummaryStore {
 	struct BodyTransferWindow {
 		InferenceSummaryStore &store;
 		BodyTransferWindow *previous;
-		std::map<std::string, Json> bodies;
+		std::map<std::string, std::shared_ptr<const Json>> bodies;
 		explicit BodyTransferWindow(InferenceSummaryStore &store) : store(store), previous(store.bodyTransfers) {
 			store.bodyTransfers = this;
 		}
@@ -48,29 +48,56 @@ class InferenceSummaryStore {
 			observeEntry(classPath(identity));
 		}
 	}
-	Json saveBody(Json body, size_t valueReferences, size_t instantiationReferences, double captureMilliseconds) {
+	Json saveBody(
+		Json body, size_t valueReferences, size_t instantiationReferences, double captureMilliseconds, const Json *previous,
+		bool speculative
+	) {
 		auto start = Clock::now();
-		Json classes = body.at("classes");
-		std::string payload = body.dump(), key = digest(payload);
-		statistics.inferenceBodiesEncoded++;
-		statistics.inferenceBodyValuesEncoded += body.at("values").size();
-		statistics.inferenceBodyValueReferences += valueReferences;
-		statistics.inferenceBodyInstantiationsEncoded += body.at("instances").size();
-		statistics.inferenceBodyInstantiationReferences += instantiationReferences;
-		if (!recordCacheAccess(bodyPath(key))) {
-			writeEntry(bodyPath(key), payload);
-			statistics.inferenceBodiesWritten++;
-		}
-		snapshots.retainProduced(bodyPath(key), payload);
 		statistics.inferenceBodyCaptureMilliseconds += captureMilliseconds;
-		statistics.inferenceBodyEncodeMilliseconds += captureMilliseconds + elapsedMilliseconds(start);
-		Json reference = Json::object();
+		Json reference{
+			{"dependencies", body.at("dependencies")}, {"classes", body.at("classes")}, {"for_values", body.at("for_values")}
+		};
+		std::string key;
+		if (previous && !previous->at("body").is_null()) {
+			const auto &priorBody = previous->at("body");
+			const auto &priorKey = priorBody.at("payload").get_ref<const std::string &>();
+			if (auto found = capturedBodies.find(priorKey); found != capturedBodies.end()) {
+				if (*found->second == body)
+					key = priorKey;
+			} else if (priorBody.at("dependencies") == reference.at("dependencies") &&
+					   priorBody.at("classes") == reference.at("classes") &&
+					   priorBody.at("for_values") == reference.at("for_values") && snapshots.available(bodyPath(priorKey))) {
+				if (*readBody(priorKey) == body)
+					key = priorKey;
+			}
+		}
+		if (key.empty()) {
+			std::string payload = body.dump();
+			key = digest(payload);
+			statistics.inferenceBodiesEncoded++;
+			statistics.inferenceBodyValuesEncoded += body.at("values").size();
+			statistics.inferenceBodyValueReferences += valueReferences;
+			statistics.inferenceBodyInstantiationsEncoded += body.at("instances").size();
+			statistics.inferenceBodyInstantiationReferences += instantiationReferences;
+			auto path = bodyPath(key);
+			if (!recordCacheAccess(path)) {
+				writeEntry(path, payload);
+				statistics.inferenceBodiesWritten++;
+			}
+			snapshots.retainProduced(path, payload);
+		} else {
+			republish(bodyPath(key), statistics.inferenceBodiesWritten);
+		}
 		reference["payload"] = key;
-		reference["dependencies"] = body.at("dependencies");
-		reference["classes"] = std::move(classes);
-		reference["for_values"] = body.at("for_values");
-		if (bodyTransfers)
-			bodyTransfers->bodies.try_emplace(key, std::move(body));
+		if (speculative || bodyTransfers) {
+			auto found = capturedBodies.find(key);
+			auto captured = found != capturedBodies.end() ? found->second : std::make_shared<const Json>(std::move(body));
+			if (speculative)
+				capturedBodies.try_emplace(key, captured);
+			if (bodyTransfers)
+				bodyTransfers->bodies.try_emplace(key, std::move(captured));
+		}
+		statistics.inferenceBodyEncodeMilliseconds += captureMilliseconds + elapsedMilliseconds(start);
 		return reference;
 	}
 	std::optional<Json> loadClasses(const Json &references, const std::set<std::string> &required) {
@@ -104,12 +131,12 @@ class InferenceSummaryStore {
 	}
 	void recordClassRestored() { statistics.inferenceClassesRestored++; }
 	void recordClassSnapshotCapture() { statistics.inferenceClassStatesCaptured++; }
-	std::optional<Json> loadBody(const Json &reference) {
+	std::shared_ptr<const Json> loadBody(const Json &reference) {
 		if (reference.is_null())
-			return std::nullopt;
+			return nullptr;
 		const auto &key = reference.at("payload").get_ref<const std::string &>();
 		if (!snapshots.available(bodyPath(key)))
-			return std::nullopt;
+			return nullptr;
 		auto replacement = replacementBodies.extract(key);
 		if (!replacement.empty()) {
 			statistics.inferenceBodyTransfers++;
@@ -122,10 +149,7 @@ class InferenceSummaryStore {
 				return std::move(product.mapped());
 			}
 		}
-		auto payload = snapshots.payload(bodyPath(key));
-		if (digest(payload) != key)
-			throw std::runtime_error("corrupt inferred body: " + key);
-		return Json::parse(payload);
+		return readBody(key);
 	}
 
 	const Json *load(const Json &reference) {
@@ -172,17 +196,27 @@ class InferenceSummaryStore {
 		return &record->second;
 	}
 
-	Json save(const Json &summary, Json body, Json classes, Json diagnostics) {
+	Json save(const Json &summary, Json body, Json classes, Json diagnostics, const Json *previous) {
 		auto start = Clock::now();
-		std::string payload = encodeInferenceSummary(summary).dump();
-		std::string key = digest(payload);
-		statistics.inferenceSummaryUnitsEncoded++;
-		fs::path path = inferenceSummaryPath(directory, key);
-		if (!recordCacheAccess(path)) {
-			writeEntry(path, payload);
-			statistics.inferenceSummaryUnitsWritten++;
+		std::string key;
+		if (previous) {
+			const Json *prior = load(*previous);
+			if (prior && *prior == summary)
+				key = previous->at("payload").get_ref<const std::string &>();
 		}
-		snapshots.retainProduced(path, payload);
+		if (key.empty()) {
+			std::string payload = encodeInferenceSummary(summary).dump();
+			key = digest(payload);
+			statistics.inferenceSummaryUnitsEncoded++;
+			fs::path path = inferenceSummaryPath(directory, key);
+			if (!recordCacheAccess(path)) {
+				writeEntry(path, payload);
+				statistics.inferenceSummaryUnitsWritten++;
+			}
+			snapshots.retainProduced(path, payload);
+		} else {
+			republish(inferenceSummaryPath(directory, key), statistics.inferenceSummaryUnitsWritten);
+		}
 		statistics.inferenceSummaryEncodeMilliseconds += elapsedMilliseconds(start);
 		SymbolicInferenceUnits dependencies;
 		for (const Json &target : captureSymbolicInferenceDependencies(summary))
@@ -236,6 +270,18 @@ class InferenceSummaryStore {
 	}
 
   private:
+	std::shared_ptr<const Json> readBody(const std::string &key) const {
+		auto payload = snapshots.payload(bodyPath(key));
+		if (digest(payload) != key)
+			throw std::runtime_error("corrupt inferred body: " + key);
+		return std::make_shared<const Json>(Json::parse(payload));
+	}
+	void republish(const fs::path &path, size_t &written) {
+		if (!recordCacheAccess(path)) {
+			writeEntry(path, snapshots.payload(path));
+			written++;
+		}
+	}
 	void observeEntry(const fs::path &path) {
 		if (snapshots.observe(path))
 			(void)recordCacheAccess(path);
@@ -245,7 +291,7 @@ class InferenceSummaryStore {
 	const fs::path &directory;
 	BuildStatistics &statistics;
 	BodyTransferWindow *bodyTransfers = nullptr;
-	std::map<std::string, Json> replacementBodies;
+	std::map<std::string, std::shared_ptr<const Json>> capturedBodies, replacementBodies;
 	std::map<std::string, Json> loaded;
 	IncrementalCacheSnapshots snapshots;
 	std::map<std::string, Json> loadedClasses;

@@ -85,9 +85,8 @@ bool inferenceSummaryHasValueState(const Json &summary) {
 Json captureSectionInferenceSummary(
 	const Section *section, const InferenceValueIdentities &identities, InferenceStorageIdentities &storage,
 	InferenceGlobalInputs &globals, const InferenceSourceIndex &sourceIndex, InferenceSummaryStore &summaryStore,
-	size_t *capturedInstantiations = nullptr,
-	const IncrementalUnitSelection *skipped = nullptr, const std::string *onlyKey = nullptr,
-	std::map<std::string, const Instantiation *> *capturedInstances = nullptr
+	size_t *capturedInstantiations = nullptr, const IncrementalUnitSelection *skipped = nullptr,
+	const std::string *onlyKey = nullptr, std::map<std::string, const Instantiation *> *capturedInstances = nullptr
 ) {
 	Json summaries = Json::object();
 	for (const auto &[key, instantiation] : section->instantiations) {
@@ -257,11 +256,14 @@ Json captureInferenceSummaries(
 			const Instantiation &instance = *instances.at(key);
 			if (instance.failure)
 				summary["failure"] = captureInferenceFailure(*instance.failure, sourceRecords());
+			const Json *previous = nullptr;
 			if (summaries.contains(path) && summaries.at(path).contains(key)) {
-				const Json *retained = summaryStore.load(summaries.at(path).at(key));
+				previous = &summaries.at(path).at(key);
+				const Json *retained = summaryStore.load(*previous);
 				requireCompilerInvariant(retained, "newly captured inference observations disappeared");
 				mergeInferenceObservedValues(summary, *retained);
-			}
+			} else if (prior && prior->contains(path) && prior->at(path).contains(key))
+				previous = &prior->at(path).at(key);
 			auto diagnostics = captureInferenceDiagnostics(context, instance.storageScope, sourceRecords, storage);
 			if (!diagnostics)
 				continue;
@@ -270,21 +272,19 @@ Json captureInferenceSummaries(
 				!instance.failure &&
 				((instance.purity == InstantiationPurity::Pure && instance.returnType.kind != DataType::Kind::Void) ||
 				 keepBodies || !native.contains({path, key}));
-			if (needsBody && instance.inferenceReusedFromCache && summaries.contains(path) && summaries.at(path).contains(key))
-				body = summaries.at(path).at(key).at("body");
-			else if (needsBody && instance.inferenceReusedFromCache && prior && prior->contains(path) &&
-					 prior->at(path).contains(key))
-				body = prior->at(path).at(key).at("body");
+			if (needsBody && instance.inferenceReusedFromCache && previous)
+				body = previous->at("body");
 			else if (needsBody && instance.bodyInferred) {
 				InferenceBodyWriter writer(identities, sourceRecords(), storage, classSnapshot);
 				Json encodedBody = writer.capture(instance);
 				body = summaryStore.saveBody(
 					std::move(encodedBody), writer.valueReferenceCount(), writer.instantiationReferenceCount(),
-					writer.captureMilliseconds()
+					writer.captureMilliseconds(), previous, false
 				);
 			}
 			Json classes = captureInferenceFactClasses(summary, identities, classSnapshot);
-			summaries[path][key] = summaryStore.save(summary, std::move(body), std::move(classes), std::move(*diagnostics));
+			summaries[path][key] =
+				summaryStore.save(summary, std::move(body), std::move(classes), std::move(*diagnostics), previous);
 		}
 	}
 	return summaries;

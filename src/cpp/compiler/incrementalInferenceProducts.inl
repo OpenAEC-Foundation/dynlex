@@ -181,13 +181,14 @@ class IncrementalInferenceProducts : public InferenceProductHooks {
 			record["failure"] = captureInferenceFailure(*instance.failure, *sources);
 		const auto &path = paths.at(section);
 		Json body = nullptr;
+		const Json *previous = nullptr;
 		if (recorded.contains(path) && recorded.at(path).contains(*identity)) {
-			const Json &previous = recorded.at(path).at(*identity);
-			const Json *retained = store.load(previous);
+			previous = &recorded.at(path).at(*identity);
+			const Json *retained = store.load(*previous);
 			requireCompilerInvariant(retained, "newly captured inference observations disappeared");
 			mergeInferenceObservedValues(record, *retained);
 			if (bodyRetained)
-				body = previous.at("body");
+				body = previous->at("body");
 		}
 		if (instance.inferenceReusedFromCache)
 			body = producers.at(instance.inferenceProductIdentity).reference.at("body");
@@ -208,11 +209,11 @@ class IncrementalInferenceProducts : public InferenceProductHooks {
 			Json encodedBody = writer.capture(instance);
 			body = store.saveBody(
 				std::move(encodedBody), writer.valueReferenceCount(), writer.instantiationReferenceCount(),
-				writer.captureMilliseconds()
+				writer.captureMilliseconds(), previous, true
 			);
 		}
 		Json classes = captureInferenceFactClasses(record, identities, classSnapshot);
-		recorded[path][*identity] = store.save(record, std::move(body), std::move(classes), std::move(*captured));
+		recorded[path][*identity] = store.save(record, std::move(body), std::move(classes), std::move(*captured), previous);
 		queryInputProofs[path][*identity] = globalInputQueries.captureQuery(instance.storageScope);
 		publications.emplace_back(path, *identity);
 		queryScopes[instance.storageScope] = {path, *identity};
