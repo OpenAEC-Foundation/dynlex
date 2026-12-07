@@ -28,6 +28,11 @@ Json encodePureReturnValues(const Instantiation &instantiation, const InferenceV
 		if (encodedArguments.size() == arguments.size())
 			results.push_back(Json::array({std::move(encodedArguments), std::move(*encodedValue)}));
 	}
+	// In-memory function and type values can be ordered by address. Persist
+	// observations in the same portable argument order used when merging trials.
+	std::ranges::sort(results.get_ref<Json::array_t &>(), {}, [](const Json &observation) -> const Json & {
+		return observation.at(0);
+	});
 	return results;
 }
 

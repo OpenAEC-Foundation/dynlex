@@ -83,6 +83,7 @@ def check_summary_unit_reuse(root, build):
     assert restored[0]["inference_summary_units_loaded"] == 4
     assert restored[0]["inference_summary_units_encoded"] == 1
     assert restored[1:] == build(False, entry=main)[1:]
+    check_portable_observation_order(root, build)
     check_evicted_pure_observations(root, build)
     check_evicted_function_observation(root, build)
 
@@ -95,6 +96,30 @@ def check_summary_unit_reuse(root, build):
     assert cold[1:] == build(False, entry=trials)[1:]
     for kind in ("inference_bodies", "inference_summary_units"):
         assert cold[0][kind + "_encoded"] == cold[0][kind + "_written"], f"duplicate encodings of {kind}"
+
+
+def check_portable_observation_order(root, build):
+    main = root / "callback_observations.dl"
+    callbacks = [
+        f'function [callback {name}]:\n    execute: @intrinsic("return", {value})\n'
+        for name, value in (("A", 1), ("B", 2))
+    ]
+    calls = (
+        'function [keep] value:\n    execute: @intrinsic("return", value)\n'
+        '@intrinsic("discard", keep @intrinsic("function", "callback A"))\n'
+        '@intrinsic("discard", keep @intrinsic("function", "callback B"))\n'
+    )
+    for index, declarations in enumerate((callbacks, callbacks[::-1])):
+        main.write_text("".join(declarations) + calls)
+        cache = root / f"callback-cache-{index}"
+        build(entry=main, cache_root=cache)
+        summaries = read_program(cache, main)["inference_summaries"]
+        observations, = (summary["pure_values"] for variants in summaries.values()
+                         for summary in variants.values() if summary["pure_values"])
+        assert len(observations) == 2
+        assert all(args == [result] and result[0] == "function" for args, result in observations)
+        paths = [result[1] for _, result in observations]
+        assert paths[0] < paths[1], "pure observations must be ordered by portable arguments"
 
 
 def check_evicted_pure_observations(root, build):
