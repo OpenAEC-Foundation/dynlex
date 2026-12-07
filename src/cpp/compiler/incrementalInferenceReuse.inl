@@ -82,90 +82,84 @@ bool inferenceSummaryHasValueState(const Json &summary) {
 		   (summary.at("observed_values").get<bool>() || !summary.at("pure_values_complete").get<bool>());
 }
 
-Json captureSectionInferenceSummary(
-	const Section *section, const InferenceValueIdentities &identities, InferenceStorageIdentities &storage,
-	InferenceGlobalInputs &globals, const InferenceSourceIndex &sourceIndex, InferenceSummaryStore &summaryStore,
-	size_t *capturedInstantiations = nullptr, const IncrementalUnitSelection *skipped = nullptr,
-	const std::string *onlyKey = nullptr, std::map<std::string, const Instantiation *> *capturedInstances = nullptr
+struct CapturedInferenceSummary {
+	std::string identity;
+	Json record;
+};
+
+std::optional<CapturedInferenceSummary> captureInferenceSummary(
+	const Section *section, const InstantiationKey &key, const Instantiation &instantiation,
+	const InferenceValueIdentities &identities, InferenceStorageIdentities &storage, InferenceGlobalInputs &globals,
+	const InferenceSourceIndex &sourceIndex, InferenceSummaryStore &summaryStore,
+	const IncrementalUnitSelection *skipped = nullptr
 ) {
-	Json summaries = Json::object();
-	for (const auto &[key, instantiation] : section->instantiations) {
-		if (!canPersistInferenceSummary(section, key, instantiation, identities))
-			continue;
-		auto encodedKey = encodeInferenceKey(key, identities);
-		if (!encodedKey)
-			continue;
-		const std::string identity = digest(encodedKey->dump());
-		if ((skipped && skipped->contains(section, identity)) || (onlyKey && identity != *onlyKey))
-			continue;
-		Json grouping = encodeGroupingProduct(instantiation.groupingProduct, sourceIndex, summaryStore);
-		if (grouping.is_null())
-			continue;
-		auto globalInputs = globals.capture(instantiation);
-		if (!globalInputs)
-			continue;
-		if (instantiation.failure) {
-			Json record = std::move(*encodedKey);
-			record["invocation"] = encodeInferenceInvocation(*section, instantiation, globals.declaration(*section));
-			record["global_inputs"] = std::move(*globalInputs);
-			record["grouping"] = std::move(grouping);
-			record["grouping_checked"] = instantiation.groupingAmbiguityRequested;
-			summaries[identity] = std::move(record);
-			if (capturedInstances)
-				(*capturedInstances)[identity] = &instantiation;
-			continue;
-		}
-		auto parameters = encodeInferenceParameters(instantiation, identities);
-		if (!parameters)
-			continue;
-		auto globalEffects = encodeGlobalEffects(instantiation, storage);
-		if (!globalEffects)
-			continue;
-		auto returnProvenance = storage.encodeProvenance(instantiation.returnAddressProvenance);
-		if (!returnProvenance)
-			continue;
-		std::set<std::pair<const ClassDefinition *, int>> visiting;
-		Json pureValues = encodePureReturnValues(instantiation, identities);
-		Json valueInputs =
-			instantiation.purity == InstantiationPurity::Pure && instantiation.returnType.kind != DataType::Kind::Void
-				? globals.captureQuery(instantiation.storageScope)
-				: Json(nullptr);
-		bool pureValuesComplete =
-			instantiation.pureReturnValuesComplete && pureValues.size() == instantiation.pureReturnValuesByArguments.size();
+	if (!canPersistInferenceSummary(section, key, instantiation, identities))
+		return std::nullopt;
+	auto encodedKey = encodeInferenceKey(key, identities);
+	if (!encodedKey)
+		return std::nullopt;
+	std::string identity = digest(encodedKey->dump());
+	if (skipped && skipped->contains(section, identity))
+		return std::nullopt;
+	Json grouping = encodeGroupingProduct(instantiation.groupingProduct, sourceIndex, summaryStore);
+	if (grouping.is_null())
+		return std::nullopt;
+	auto globalInputs = globals.capture(instantiation);
+	if (!globalInputs)
+		return std::nullopt;
+	if (instantiation.failure) {
 		Json record = std::move(*encodedKey);
 		record["invocation"] = encodeInferenceInvocation(*section, instantiation, globals.declaration(*section));
+		record["global_inputs"] = std::move(*globalInputs);
 		record["grouping"] = std::move(grouping);
 		record["grouping_checked"] = instantiation.groupingAmbiguityRequested;
-		record.update(
-			Json{
-				{"failure", nullptr},
-				{"parameters", std::move(*parameters)},
-				{"return_type", *inferenceTypeIdentity(instantiation.returnType, identities.classes, visiting)},
-				{"purity", static_cast<int>(instantiation.purity)},
-				{"has_return_address_provenance", instantiation.hasReturnAddressProvenance},
-				{"return_provenance", std::move(*returnProvenance)},
-				{"return_storage_parameter", instantiation.returnPointerStorageParameterName
-												 ? Json(*instantiation.returnPointerStorageParameterName)
-												 : Json(nullptr)},
-				{"return_storage_ambiguous", instantiation.returnPointerStorageAmbiguous},
-				{"falls_through", instantiation.fallsThrough},
-				{"return_intrinsic", instantiation.hasReturnIntrinsic},
-				{"unknown_write", instantiation.writesThroughUnknownAddress},
-				{"unknown_escape", instantiation.externallyEscapesUnknownAddress},
-				{"global_inputs", std::move(*globalInputs)},
-				{"pure_values", std::move(pureValues)},
-				{"pure_value_inputs", std::move(valueInputs)},
-				{"pure_values_complete", pureValuesComplete},
-				{"global_effects", std::move(*globalEffects)}
-			}
-		);
-		summaries[identity] = std::move(record);
-		if (capturedInstances)
-			(*capturedInstances)[identity] = &instantiation;
-		if (capturedInstantiations)
-			(*capturedInstantiations)++;
+		return CapturedInferenceSummary{std::move(identity), std::move(record)};
 	}
-	return summaries;
+	auto parameters = encodeInferenceParameters(instantiation, identities);
+	if (!parameters)
+		return std::nullopt;
+	auto globalEffects = encodeGlobalEffects(instantiation, storage);
+	if (!globalEffects)
+		return std::nullopt;
+	auto returnProvenance = storage.encodeProvenance(instantiation.returnAddressProvenance);
+	if (!returnProvenance)
+		return std::nullopt;
+	std::set<std::pair<const ClassDefinition *, int>> visiting;
+	Json pureValues = encodePureReturnValues(instantiation, identities);
+	Json valueInputs =
+		instantiation.purity == InstantiationPurity::Pure && instantiation.returnType.kind != DataType::Kind::Void
+			? globals.captureQuery(instantiation.storageScope)
+			: Json(nullptr);
+	bool pureValuesComplete =
+		instantiation.pureReturnValuesComplete && pureValues.size() == instantiation.pureReturnValuesByArguments.size();
+	Json record = std::move(*encodedKey);
+	record["invocation"] = encodeInferenceInvocation(*section, instantiation, globals.declaration(*section));
+	record["grouping"] = std::move(grouping);
+	record["grouping_checked"] = instantiation.groupingAmbiguityRequested;
+	record.update(
+		Json{
+			{"failure", nullptr},
+			{"parameters", std::move(*parameters)},
+			{"return_type", *inferenceTypeIdentity(instantiation.returnType, identities.classes, visiting)},
+			{"purity", static_cast<int>(instantiation.purity)},
+			{"has_return_address_provenance", instantiation.hasReturnAddressProvenance},
+			{"return_provenance", std::move(*returnProvenance)},
+			{"return_storage_parameter", instantiation.returnPointerStorageParameterName
+											 ? Json(*instantiation.returnPointerStorageParameterName)
+											 : Json(nullptr)},
+			{"return_storage_ambiguous", instantiation.returnPointerStorageAmbiguous},
+			{"falls_through", instantiation.fallsThrough},
+			{"return_intrinsic", instantiation.hasReturnIntrinsic},
+			{"unknown_write", instantiation.writesThroughUnknownAddress},
+			{"unknown_escape", instantiation.externallyEscapesUnknownAddress},
+			{"global_inputs", std::move(*globalInputs)},
+			{"pure_values", std::move(pureValues)},
+			{"pure_value_inputs", std::move(valueInputs)},
+			{"pure_values_complete", pureValuesComplete},
+			{"global_effects", std::move(*globalEffects)}
+		}
+	);
+	return CapturedInferenceSummary{std::move(identity), std::move(record)};
 }
 
 Json captureInferenceClasses(
@@ -248,12 +242,15 @@ Json captureInferenceSummaries(
 		return *sources;
 	};
 	for (const auto &[section, path] : sectionPaths) {
-		std::map<std::string, const Instantiation *> instances;
-		Json variants = captureSectionInferenceSummary(
-			section, identities, storage, globals, sourceIndex, summaryStore, nullptr, skipped, nullptr, &instances
-		);
-		for (auto &[key, summary] : variants.items()) {
-			const Instantiation &instance = *instances.at(key);
+		std::map<std::string, std::pair<const Instantiation *, Json>> variants;
+		for (const auto &[key, instance] : section->instantiations)
+			if (auto captured = captureInferenceSummary(
+					section, key, instance, identities, storage, globals, sourceIndex, summaryStore, skipped
+				))
+				variants.emplace(std::move(captured->identity), std::pair{&instance, std::move(captured->record)});
+		for (auto &[key, captured] : variants) {
+			const auto &instance = *captured.first;
+			Json &summary = captured.second;
 			if (instance.failure)
 				summary["failure"] = captureInferenceFailure(*instance.failure, sourceRecords());
 			const Json *previous = nullptr;
@@ -279,12 +276,12 @@ Json captureInferenceSummaries(
 				Json encodedBody = writer.capture(instance);
 				body = summaryStore.saveBody(
 					std::move(encodedBody), writer.valueReferenceCount(), writer.instantiationReferenceCount(),
-					writer.captureMilliseconds(), previous, false
+					writer.captureMilliseconds(), previous
 				);
 			}
 			Json classes = captureInferenceFactClasses(summary, identities, classSnapshot);
 			summaries[path][key] =
-				summaryStore.save(summary, std::move(body), std::move(classes), std::move(*diagnostics), previous);
+				summaryStore.save(key, summary, std::move(body), std::move(classes), std::move(*diagnostics), previous);
 		}
 	}
 	return summaries;

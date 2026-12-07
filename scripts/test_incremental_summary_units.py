@@ -1,6 +1,7 @@
 """A leaf edit loads and persists only its concrete inference summary."""
 
 import json
+from pathlib import Path
 
 from cache_payloads import read_payload
 
@@ -84,6 +85,16 @@ def check_summary_unit_reuse(root, build):
     assert restored[1:] == build(False, entry=main)[1:]
     check_evicted_pure_observations(root, build)
     check_evicted_function_observation(root, build)
+
+    # Rejected groupings publish the same concrete products repeatedly before
+    # the final snapshot. An empty cache needs one encoding per distinct payload.
+    fixture = Path(__file__).resolve().parents[1] / "tests/required/cached_callee_grouping_replay/main.dl"
+    trials = root / "publication_trials.dl"
+    trials.write_bytes(fixture.read_bytes())
+    cold = build(entry=trials, cache_root=root / "trial-cache")
+    assert cold[1:] == build(False, entry=trials)[1:]
+    for kind in ("inference_bodies", "inference_summary_units"):
+        assert cold[0][kind + "_encoded"] == cold[0][kind + "_written"], f"duplicate encodings of {kind}"
 
 
 def check_evicted_pure_observations(root, build):
