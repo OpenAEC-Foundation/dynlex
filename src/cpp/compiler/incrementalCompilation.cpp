@@ -696,6 +696,7 @@ bool compileIncrementally(
 			statistics.matcherRestoreMilliseconds = matcherCache.restoreTimeMilliseconds();
 			context.reuseMatcherResult = {};
 			context.recordMatcherResult = {};
+			context.commitMatcherResult = {};
 			context.prepareDeferredMatcherReplay = {};
 			context.restoreDeferredBodyUnits = {};
 			context.preparePrecedenceMatcherReplay = {};
