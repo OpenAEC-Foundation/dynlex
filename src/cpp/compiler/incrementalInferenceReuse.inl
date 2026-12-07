@@ -248,7 +248,7 @@ Json captureInferenceSummaries(
 			if (auto captured = captureInferenceSummary(
 					section, key, instance, identities, storage, globals, sourceIndex, summaryStore, skipped
 				))
-				variants.emplace(std::move(captured->identity), std::pair{&instance, std::move(captured->record)});
+				variants.insert_or_assign(std::move(captured->identity), std::pair{&instance, std::move(captured->record)});
 		for (auto &[key, captured] : variants) {
 			const auto &instance = *captured.first;
 			Json &summary = captured.second;
