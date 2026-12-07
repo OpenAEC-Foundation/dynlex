@@ -33,13 +33,13 @@ and embedded in both compilers to finalize executable modules and their memory l
 Set `DYNLEX_LLVM_CACHE_DIR` to use an explicit
 cache location instead. Build that toolchain independently with:
 
-The native and browser compilers use jemalloc by default. For allocator
-comparisons or AddressSanitizer builds, configure with
-`-DDYNLEX_USE_JEMALLOC=OFF`. The allocator is linked into the compiler only.
-
 ```bash
 ./scripts/build_llvm.sh native
 ```
+
+The native and browser compilers use jemalloc by default. For allocator
+comparisons or AddressSanitizer builds, configure with
+`-DDYNLEX_USE_JEMALLOC=OFF`. The allocator is linked into the compiler only.
 
 The normal build uses `-O2` while retaining debug information and compiler
 invariants. Use `./scripts/build.sh --debug` when an unoptimized executable is

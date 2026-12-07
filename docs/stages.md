@@ -372,6 +372,8 @@ generated functions. It stores declaration digests and content keys for only the
 reference tables that differ from the expanded projection. Both boundaries share
 content-addressed binary reference tables in the matcher store. A function's ordered
 resolved-match identities are another binary unit whose key is its match fingerprint.
+Fresh identities hash the canonical reference bytes in argument and submatch order.
+References in the same projection share serialized trie paths and definition identities.
 Unchanged functions carry these keys forward without copying or serializing their
 individual reference records. A changed function decodes only its previous tables
 and retains matching references' identities through string views. The matcher index
@@ -2159,8 +2161,10 @@ Only a variant consumed by preinference or ordinary inference loads its record;
 retaining other variants does not expand their types or observed values.
 Each record interns its structural types, including nested class layouts,
 array elements, and callback signatures. Loading restores the identities used
-by inference validation and summary keys. Freshly inferred variants are encoded
-individually, and an unchanged interface reuses the same stored record.
+by inference validation and summary keys. A discarded trial captures its concrete
+variant directly. Publication compares its complete facts with prior records for
+that invocation before interning types and encoding a new summary. Diagnostics
+and the selected body have independent references.
 `inference_summary_units_loaded`, `inference_summary_units_encoded`, and
 `inference_summary_units_written` expose this work, with
 `inference_summary_load_ms` and `inference_summary_encode_ms` timings.

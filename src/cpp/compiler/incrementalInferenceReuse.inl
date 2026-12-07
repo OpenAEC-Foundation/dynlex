@@ -50,11 +50,7 @@ std::optional<PureReturnValues> decodePureReturnValues(const Json &encoded, cons
 	return results;
 }
 
-bool canPersistInferenceSummary(
-	const Section *section, const InstantiationKey &key, const Instantiation &instantiation,
-	const InferenceValueIdentities &identities
-) {
-	std::set<std::pair<const ClassDefinition *, int>> visiting;
+bool canPersistInferenceSummary(const Section *section, const InstantiationKey &key, const Instantiation &instantiation) {
 	bool callable = (section->type == SectionType::Function && !section->isFlex) || section->type == SectionType::Retain ||
 					section->type == SectionType::Release;
 	if (!callable || instantiation.inferring || instantiation.needsReinfer)
@@ -70,8 +66,7 @@ bool canPersistInferenceSummary(
 	if (!instantiation.valid || !instantiation.returnType.isDeduced())
 		return false;
 	requireCompilerInvariant(instantiation.storageScope != nullptr, "inferred unit has no storage scope");
-	return inferenceTypeIdentity(instantiation.returnType, identities.classes, visiting).has_value() &&
-		   instantiation.argumentTypes == key.argumentTypes &&
+	return instantiation.argumentTypes == key.argumentTypes &&
 		   (!instantiation.returnType.isMetaType() || instantiation.purity == InstantiationPurity::Pure) &&
 		   !instantiation.memoryViolation;
 }
@@ -93,8 +88,15 @@ std::optional<CapturedInferenceSummary> captureInferenceSummary(
 	const InferenceSourceIndex &sourceIndex, InferenceSummaryStore &summaryStore,
 	const IncrementalUnitSelection *skipped = nullptr
 ) {
-	if (!canPersistInferenceSummary(section, key, instantiation, identities))
+	if (!canPersistInferenceSummary(section, key, instantiation))
 		return std::nullopt;
+	std::optional<Json> returnType;
+	if (!instantiation.failure) {
+		std::set<std::pair<const ClassDefinition *, int>> visiting;
+		returnType = inferenceTypeIdentity(instantiation.returnType, identities.classes, visiting);
+		if (!returnType)
+			return std::nullopt;
+	}
 	auto encodedKey = encodeInferenceKey(key, identities);
 	if (!encodedKey)
 		return std::nullopt;
@@ -124,7 +126,6 @@ std::optional<CapturedInferenceSummary> captureInferenceSummary(
 	auto returnProvenance = storage.encodeProvenance(instantiation.returnAddressProvenance);
 	if (!returnProvenance)
 		return std::nullopt;
-	std::set<std::pair<const ClassDefinition *, int>> visiting;
 	Json pureValues = encodePureReturnValues(instantiation, identities);
 	Json valueInputs =
 		instantiation.purity == InstantiationPurity::Pure && instantiation.returnType.kind != DataType::Kind::Void
@@ -140,7 +141,7 @@ std::optional<CapturedInferenceSummary> captureInferenceSummary(
 		Json{
 			{"failure", nullptr},
 			{"parameters", std::move(*parameters)},
-			{"return_type", *inferenceTypeIdentity(instantiation.returnType, identities.classes, visiting)},
+			{"return_type", std::move(*returnType)},
 			{"purity", static_cast<int>(instantiation.purity)},
 			{"has_return_address_provenance", instantiation.hasReturnAddressProvenance},
 			{"return_provenance", std::move(*returnProvenance)},
