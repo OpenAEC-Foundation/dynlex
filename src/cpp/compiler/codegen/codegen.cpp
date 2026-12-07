@@ -915,6 +915,15 @@ bool generateSectionCode(ParseContext &context, Section *section, InstantiatedSe
 				return false;
 			lastGeneratedValue = generatedLine.value;
 		}
+		if (lineExpression && line->sectionOpening && line->sectionOpening->runsInEnclosingBody() &&
+			lineExpression->sectionOutcome.read().kind == Expression::SectionOutcome::Kind::None &&
+			lineExpression->sectionBodyExecution == Expression::SectionBodyExecution::None) {
+			InstantiatedSectionBody *openedBody = body ? body->bodyForChild(line->sectionOpening) : nullptr;
+			if (!generateSectionCode(context, line->sectionOpening, openedBody))
+				return false;
+			if (!*lineExpression->executionFallsThrough)
+				break;
+		}
 		if (lineExpression && lineExpression->sectionOutcome.read().kind == Expression::SectionOutcome::Kind::FunctionReturn) {
 			break;
 		}

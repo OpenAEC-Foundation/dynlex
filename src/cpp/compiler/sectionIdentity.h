@@ -50,6 +50,7 @@ template <typename Visitor> void visitSectionIdentities(Section *section, const 
 }
 
 inline bool hasCodegenSectionIdentity(const Section &section) {
-	return (section.type == SectionType::Function && !section.isFlex && !section.patternDefinitions.empty()) ||
-		   section.type == SectionType::Class || section.type == SectionType::Retain || section.type == SectionType::Release;
+	bool isCallable = section.type == SectionType::Function || section.type == SectionType::Section;
+	return (isCallable && !section.isFlex && !section.patternDefinitions.empty()) || section.type == SectionType::Class ||
+		   section.type == SectionType::Retain || section.type == SectionType::Release;
 }

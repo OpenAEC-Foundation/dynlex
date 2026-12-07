@@ -1,0 +1,14 @@
+section write header:
+    execute: @intrinsic("discard", @intrinsic("call", "libc", "putchar", @intrinsic("type", "int"), 65))
+
+write header:
+    @intrinsic("discard", @intrinsic("call", "libc", "putchar", @intrinsic("type", "int"), 66))
+
+function from the caller body:
+    execute:
+        write header:
+            @intrinsic("return", 7)
+        @intrinsic("return", 0)
+
+@intrinsic("discard", @intrinsic("call", "libc", "putchar", @intrinsic("type", "int"), @intrinsic("add", from the caller body, 48)))
+@intrinsic("discard", @intrinsic("call", "libc", "putchar", @intrinsic("type", "int"), 10))
