@@ -31,7 +31,7 @@ function(dynlex_link_compiler_allocator target)
     if(APPLE)
         # Resolve new/delete directly in the compiler. Other C allocation
         # clients continue to reach jemalloc through its Darwin malloc zone.
-        list(APPEND options --enable-cxx --with-cxx-stdlib=libc++)
+        list(APPEND options --enable-cxx --with-cxx-stdlib=libcxx)
         list(APPEND env "CXXFLAGS=${flags}")
     else()
         list(APPEND options --disable-cxx)
