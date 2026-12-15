@@ -16,7 +16,7 @@ const metadata = line => text(JSON.stringify({ uri: 'file:///workspace/main.dl',
   range: { start: { line, character: 0 }, end: { line, character: 5 } },
   types, variables: [{ name: 'counter', type: 0, initialized: true,
     uri: 'file:///workspace/main.dl', range: { start: { line: 0, character: 4 }, end: { line: 0, character: 11 } } },
-  { name: 'values', type: 1, initialized: true }] }));
+  { name: 'values', type: 1, initialized: true, uri: 'file:///workspace/helper.dl' }] }));
 const points = [0, 1, 2, 3].map(metadata);
 const view = new DataView(memory.buffer), addresses = 16384, values = 16400;
 view.setUint32(addresses, values, true); view.setUint32(addresses + 4, values, true);
@@ -75,6 +75,7 @@ await embedded.point(other, addresses);
 assert.equal(steps.length,0);
 const first = embedded.point(points[0],addresses);
 assert.equal(steps.at(-1).frames[0].range.start.line,0);
+assert.deepEqual(steps.at(-1).frames[0].variables.map(variable => variable.name), ['counter']);
 embedded.command({command:'into',pause:1});
 await first;
 embedded.enter(helper,other);

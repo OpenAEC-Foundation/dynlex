@@ -111,7 +111,7 @@ export class ProgramDebugger {
         variables: metadata.variables.map((variable, index) => ({
           ...this.describe(variable.name, variable.type, this.view(addresses + index * 4, 4).getUint32(0, true),
             metadata.types, variable.initialized), uri: variable.uri, range: variable.range
-        })) };
+        })).filter(variable => !this.source || variable.uri === this.source) };
     });
   }
   variables(reference, start = 0, count = 100) {
