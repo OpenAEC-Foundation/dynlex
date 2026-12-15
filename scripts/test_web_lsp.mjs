@@ -95,3 +95,10 @@ delete files["helper.dl"];
 imports(files);
 assert.equal(read(helperUri), null, "A deleted workspace source returned stale text");
 console.log("WebAssembly source reads preserve current workspace bytes, open aliases and partial imports.");
+
+initialize("import lib/std.dl\nset counter to 1\nprint line counter\n");
+const hover = send("textDocument/hover", { textDocument: { uri }, position: { line: 2, character: 13 } }, true);
+assert.deepEqual(hover.dynlexVariable, {
+  name: "counter", uri, range: { start: { line: 1, character: 4 }, end: { line: 1, character: 11 } }
+}, "A paused hover must identify the declaration in the debugger's frame");
+console.log("WebAssembly variable hovers include the declaration URI and range.");
