@@ -271,7 +271,9 @@ generateCaseIntrinsic(ParseContext &context, Expression *callExpr, const std::ve
 	context.currentSwitchInst->addCase(caseConst, caseBlock);
 
 	builder.SetInsertPoint(caseBlock);
-	activeSectionFlexBodyFrame(context).continuationBlock = context.currentSwitchExitBlock;
+	auto &frame = activeSectionFlexBodyFrame(context);
+	emitDebugLocation(context, frame.openingExpression->range);
+	frame.continuationBlock = context.currentSwitchExitBlock;
 
 	return nullptr;
 }
@@ -305,7 +307,9 @@ generateCaseIntrinsic(ParseContext &context, Expression *callExpr, const std::ve
 	llvm::BasicBlock *defaultBlock = context.currentSwitchInst->getDefaultDest();
 	defaultBlock->getTerminator()->eraseFromParent();
 	builder.SetInsertPoint(defaultBlock);
-	activeSectionFlexBodyFrame(context).continuationBlock = context.currentSwitchExitBlock;
+	auto &frame = activeSectionFlexBodyFrame(context);
+	emitDebugLocation(context, frame.openingExpression->range);
+	frame.continuationBlock = context.currentSwitchExitBlock;
 
 	return nullptr;
 }

@@ -905,7 +905,10 @@ bool generateSectionCode(ParseContext &context, Section *section, InstantiatedSe
 		}
 
 		if (lineExpression) {
-			if (lineExpression->sectionOutcome.read().kind != Expression::SectionOutcome::Kind::Loop)
+			// Loop and switch arm headers execute in the blocks created by their intrinsics.
+			using Kind = Expression::SectionOutcome::Kind;
+			const auto kind = lineExpression->sectionOutcome.read().kind;
+			if (kind != Kind::Loop && kind != Kind::Case && kind != Kind::DefaultCase)
 				emitDebugLocation(context, lineExpression->range);
 			if (context.diBuilder && line->sourceFile && context.currentDebugScope) {
 				auto &builder = static_cast<llvm::IRBuilder<> &>(*context.llvmBuilder);

@@ -2,4 +2,16 @@ import helper.dl
 @intrinsic("store", counter, 1)
 report counter
 @intrinsic("store", counter, 9)
-@intrinsic("discard", @intrinsic("variadic call", "libc", "printf", @intrinsic("type", "int", 32), 1, "%d\n", counter))
+@intrinsic("store", written, @intrinsic("variadic call", "libc", "printf", @intrinsic("type", "int", 32), 1, "%d\n", counter))
+match on written:
+    case 1:
+        @intrinsic("store", counter, 0)
+    case 2:
+        @intrinsic("store", counter, 10)
+    otherwise:
+        @intrinsic("store", counter, 11)
+match on written:
+    case 9:
+        @intrinsic("store", counter, 0)
+    otherwise:
+        @intrinsic("store", counter, 12)
