@@ -45,10 +45,15 @@ export async function verifyDebuggerSession() {
   session.command({ command: 'breakpoints', breakpoints: [{ uri: mainUri, line: 4 }] });
   command(stopped, 'continue'); stopped = await pause();
   require(stopped.reason === 'breakpoint' && value(stopped, 'counter') === '9', 'Continue missed the breakpoint or retained an old value');
-  for (const line of [5, 8, 9, 12, 15, 16]) {
+  // This unfiltered session also visits the imported switch implementation.
+  const selectedLines = [];
+  for (let step = 0; step < 8; step++) {
     command(stopped, 'over'); stopped = await pause();
-    require(stopped.frames[0].range.start.line === line, 'Stepping must follow only the selected case or default');
+    const frame = stopped.frames[0];
+    if (frame.uri === mainUri) selectedLines.push(frame.range.start.line);
+    else require(frame.uri.endsWith('/helper.dl') && frame.range.start.line === 6, 'Unexpected switch implementation');
   }
+  require(selectedLines.join() === '5,8,9,12,15,16', 'Stepping reached the wrong switch lines: ' + selectedLines);
   command(stopped, 'continue'); await running;
   require(output.join('') === '2\n9\n' && session.frames.length === 0, 'The debug session lost output or retained call frames');
   return { output: output.join(''), frames: 2, hoverValue: '2', breakpointValue: '9' };
