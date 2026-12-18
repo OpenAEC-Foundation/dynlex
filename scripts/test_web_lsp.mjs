@@ -105,7 +105,10 @@ function complete(line, character, capabilities, history = "") {
   send("dynlex/activeCursorChanged", {clientId: "snippets", uri, version: 1, position: {line: row, character: 0}});
   send("textDocument/didChange", {textDocument: {uri, version: ++version},
     contentChanges: [{range: {start: {line: row, character: 0}, end: {line: row, character: 16}}, text: line}]});
-  return send("textDocument/completion", {textDocument: {uri}, position: {line: row, character}}, true).items;
+  const list = send("textDocument/completion", {textDocument: {uri}, position: {line: row, character}}, true);
+  if (line === "loop  times:" && character === 5)
+    assert(list.isIncomplete, "An empty field must refresh as its prefix grows into a nested snippet");
+  return list.items;
 }
 assert(!complete("loo", 3, {}).some(item => item.insertTextFormat === 2));
 const loops = complete("loo", 3, snippetSupport);
@@ -145,6 +148,8 @@ const expressions = 'to get twice {value} plus one: return (value * 2) + 1\n' +
   'loop twice trips plus one times: print line 1\nloop twice trips plus one times: print line 2\n';
 const inner = complete("loop twi times:", 8, snippetSupport, expressions)
   .sort((a, b) => a.sortText.localeCompare(b.sortText));
+const short = complete("loop tw times:", 7, snippetSupport, expressions);
+assert.equal(short.filter(item => item.label.trim() === "twice").length, 1, JSON.stringify(short.map(item=>item.label)));
 assert.equal(inner[0].textEdit.newText, "twice trips plus one");
 assert.equal(inner[0].textEdit.range.start.character, 5);
 assert(inner.some(item => item.label === "twice {} plus one"));

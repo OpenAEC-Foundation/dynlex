@@ -1,6 +1,8 @@
 [
   {"line":"g","include":["get "],"exclude":["get"]},
   {"line":"r","include":["row "],"exclude":["row"]},
+  {"line":"ro","include":["row ","row across the river","row to the other bank","row back"]},
+  {"line":"prin","include":["print ","print line","print lines"]},
   {"line":"row ","include":["across the ","back","to the other "],"exclude":["*","+","-","/","= ","<value>","<expression>"],
    "frontier":{"include":[["literal","across"],["literal","back"],["literal","to"]],"canComplete":false}},
   {"line":"row a","frontier":{"include":[["literal","cross"]],"exclude":[["literal","across"],["literal",""]]}},

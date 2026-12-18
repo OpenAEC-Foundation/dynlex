@@ -676,10 +676,11 @@ CompletionList collectCompletions(const CompletionContext &context) {
 	}
 
 	std::string matchPrefix = normalizeCompletionWhitespace(trimLeft(context.linePrefix));
-	// A one-letter result can gain templates when the second letter arrives.
+	// Editors filter a complete list locally. Both an empty argument and
+	// the first letter can gain new phrases when a second letter arrives.
 	if (context.document) {
 		auto prefix = splitCompletionPrefix(matchPrefix);
-		result.isIncomplete = prefix.partial && prefix.partial->text.size() == 1;
+		result.isIncomplete = !prefix.partial || prefix.partial->text.size() == 1;
 	}
 	collectMatcherFrontierCompletions(SectionType::Function, "function pattern", context, matchPrefix, items, seenLabels);
 	collectMatcherFrontierCompletions(SectionType::Section, "section pattern", context, matchPrefix, items, seenLabels);
@@ -689,6 +690,15 @@ CompletionList collectCompletions(const CompletionContext &context) {
 	// With the rest of the line already in place, prefer a local value over
 	// alternative continuations.
 	if (context.snippets && context.beforeSuffix) {
+		// A word may be both a complete expression and the prefix of a
+		// longer pattern. Don't offer a second copy with a redundant space
+		// when the surrounding pattern already supplies that separator.
+		if (context.document->getLine(context.line)[context.character] == ' ') {
+			std::erase_if(items, [&](const CompletionItem &item) {
+				return item.kind == CompletionItemKind::Keyword && item.label.ends_with(' ') &&
+					   seenLabels.contains(item.label.substr(0, item.label.size() - 1));
+			});
+		}
 		for (auto &item : items) {
 			if (item.sortText && item.sortText->starts_with("1_"))
 				(*item.sortText)[0] = '3';
