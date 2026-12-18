@@ -110,7 +110,8 @@ target the default Studio layout and theme.
   The expected proceeds change from 240 to 300.
 
 Choose `--speed fast`, `normal` or `slow` for base delays of 35, 90 or 350 ms.
-Slow is the default. In the slow rental replay, the typist pauses for 650 ms
+Slow is the default. The slow rental replay types `s`, checks for an inline
+`et` without a dropdown, then accepts `set ` with Tab. It pauses for 650 ms
 after each letter of `pri`, `rent` and `guests`. The replay samples the first
 menu row on screen and logs elapsed time within the word and potential keys
 saved after paying for Tab. These checkpoints use exact prefixes. Elsewhere

@@ -20,7 +20,18 @@ to [observe suggestions for] {string:word} [through letter] {integer:count}:
             report replay failure (formatted "Unexpected completion menu after '{prefix}'")
 
 to [split the rental in Studio with] {a pointer to a Studio typist:writer}:
-    type "set rent to " as writer
+    if writer's observes suggestions:
+        type "s" as writer
+        # The caret follows the s at x=40. Only the inline suffix is to its right.
+        wait for "inline set" at 44 by 246 above 95
+        if text is visible across 420 pixels at 20 by 278 above 190:
+            report replay failure "A first-letter prediction opened a menu."
+        report replay step "Inline prediction after s, accepting with Tab"
+        sleep for 650 milliseconds
+        press "Tab"
+        type "rent to " as writer
+    else:
+        type "set rent to " as writer
     type "960" deliberately as writer
     start a new line
     type "set guests to " as writer
