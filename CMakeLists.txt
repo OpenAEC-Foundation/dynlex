@@ -135,6 +135,7 @@ if(NOT LLVM_ENABLE_RTTI)
         src/cpp/compiler/incrementalCompilation.cpp
         src/cpp/compiler/incrementalModulePartition.cpp
         src/cpp/compiler/numericLiteral.cpp
+        tests/cpp/compilerIdentityTest.cpp
         src/cpp/compiler/codegen/llvmOptimizer.cpp
         APPEND PROPERTY COMPILE_OPTIONS ${DYNLEX_LLVM_NO_RTTI_FLAG}
     )
