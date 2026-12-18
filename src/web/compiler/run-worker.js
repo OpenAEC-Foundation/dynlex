@@ -1,9 +1,23 @@
 import { buildRuntimeImports, createRuntimeFilesystem, inspectRuntimeWasmLayout, runProgramEntry } from './runtimeImports.js';
+import { ProgramDebugger } from './debugger.js';
+import { readCString } from './runtimeFilesystem.js';
 import { collectProgramResults } from './program-results.js';
+
+let debuggerSession;
 
 // Every invocation runs in its own disposable worker. Termination interrupts a
 // program even when it never yields, prints, or reaches an instrumented line.
-self.onmessage = async ({ data: { id, payload } }) => {
+self.onmessage = async ({ data: { id, type, payload } }) => {
+  if (type === 'debug') {
+    try {
+      if (!debuggerSession) throw new Error('The program has no active debugger');
+      self.postMessage({ id, result: debuggerSession.command(payload) });
+    } catch (error) {
+      console.error('DynLex debugger:', error);
+      self.postMessage({ id, error: 'An error occurred. Check the log.' });
+    }
+    return;
+  }
   let buffered = '', length = 0;
   const flush = () => {
     if (buffered.length) { self.postMessage({ id, event: { type: 'program-output', output: buffered } }); buffered = ''; }
@@ -27,10 +41,27 @@ self.onmessage = async ({ data: { id, payload } }) => {
       }
     }
     const runtime = buildRuntimeImports(output, filesystem, inspectRuntimeWasmLayout(payload.wasm));
+    if (payload.debugged) {
+      if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
+        throw new Error('Browser debugging requires WebAssembly JavaScript Promise Integration');
+      debuggerSession = new ProgramDebugger(runtime.env.__linear_memory, readCString,
+        event => {
+          // A paused program may not yet have created every requested file.
+          if (event.type === 'program-paused' && payload.debugSource) {
+            const written = payload.resultFiles.filter(name => filesystem.files.has(name));
+            event.files = collectProgramResults(filesystem, written, payload.outputLimit);
+          }
+          self.postMessage({ id, event });
+        }, flush, payload.breakpoints, payload.debugSource);
+      runtime.env.dynlex_debug_enter = (name, location) => debuggerSession.enter(name, location);
+      runtime.env.dynlex_debug_leave = () => debuggerSession.leave();
+      runtime.env.dynlex_debug_location = new WebAssembly.Suspending((metadata, addresses) => debuggerSession.point(metadata, addresses));
+    }
     const start = performance.now();
     const { instance } = await WebAssembly.instantiate(payload.wasm, runtime);
     self.postMessage({ id, event: { type: 'program-started' } });
-    const status = runProgramEntry(instance.exports.main);
+    const main = payload.debugged ? WebAssembly.promising(instance.exports.main) : instance.exports.main;
+    const status = await runProgramEntry(main);
     if (status !== 0) throw new Error(`Program exited with status ${status}`);
     flush();
     const files=collectProgramResults(filesystem,payload.resultFiles,payload.outputLimit);
@@ -39,6 +70,8 @@ self.onmessage = async ({ data: { id, payload } }) => {
     flush();
     console.error('DynLex program:', error);
     self.postMessage({ id, error: 'An error occurred. Check the log.' });
+  } finally {
+    debuggerSession = undefined;
   }
 };
 self.postMessage({ ready: true });

@@ -331,6 +331,7 @@ struct ParseContext {
 		bool emitDebugInfo = false;
 		bool traceExecution = false;
 		BodyCheckMode bodyCheckMode = BodyCheckMode::All;
+		bool debugExecution = false;
 	} options;
 
 	// LLVM

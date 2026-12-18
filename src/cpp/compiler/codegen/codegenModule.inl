@@ -290,6 +290,7 @@ bool generateCode(ParseContext &context, const std::function<bool(ParseContext &
 	if (!linkRunPrograms(context))
 		return false;
 	sortDebugTypeProducts(*context.llvmModule);
+	finalizeDebugInstrumentation(context);
 	stabilizeStaticReferenceIdentities(*context.llvmModule);
 	applyTargetFunctionAttributes(context);
 

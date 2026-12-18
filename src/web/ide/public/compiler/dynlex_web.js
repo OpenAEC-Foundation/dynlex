@@ -4666,6 +4666,7 @@ var _dynlex_web_init,
   _dynlex_web_update_import_sources,
   _dynlex_web_compile_and_emit_wasm,
   _dynlex_web_compile_and_emit_wasm_traced,
+  _dynlex_web_compile_and_emit_wasm_debugged,
   _dynlex_web_compile_and_emit_shader_spirv,
   _dynlex_web_get_diagnostics_json,
   _dynlex_web_get_output_wasm_ptr,
@@ -5037,6 +5038,7 @@ function assignWasmExports(wasmExports) {
   _dynlex_web_update_import_sources = Module['_dynlex_web_update_import_sources'] = wasmExports['dynlex_web_update_import_sources'];
   _dynlex_web_compile_and_emit_wasm = Module['_dynlex_web_compile_and_emit_wasm'] = wasmExports['dynlex_web_compile_and_emit_wasm'];
   _dynlex_web_compile_and_emit_wasm_traced = Module['_dynlex_web_compile_and_emit_wasm_traced'] = wasmExports['dynlex_web_compile_and_emit_wasm_traced'];
+  _dynlex_web_compile_and_emit_wasm_debugged = Module['_dynlex_web_compile_and_emit_wasm_debugged'] = wasmExports['dynlex_web_compile_and_emit_wasm_debugged'];
   _dynlex_web_compile_and_emit_shader_spirv = Module['_dynlex_web_compile_and_emit_shader_spirv'] = wasmExports['dynlex_web_compile_and_emit_shader_spirv'];
   _dynlex_web_get_diagnostics_json = Module['_dynlex_web_get_diagnostics_json'] = wasmExports['dynlex_web_get_diagnostics_json'];
   _dynlex_web_get_output_wasm_ptr = Module['_dynlex_web_get_output_wasm_ptr'] = wasmExports['dynlex_web_get_output_wasm_ptr'];

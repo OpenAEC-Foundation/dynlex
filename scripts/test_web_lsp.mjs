@@ -158,3 +158,9 @@ assert(!ranked("loo", "to local {hidden}:\n    loop hidden times: print line 1\n
   .some(item => item.label === "loop hidden times"));
 assert(!ranked("loop trips times: pri", "loop trips times: print line 2\n").some(item => item.label === "loop trips times"));
 console.log("Verified multiword, nested and usage-ranked pattern completions.");
+initialize("import lib/std.dl\nset counter to 1\nprint line counter\n");
+const hover = send("textDocument/hover", { textDocument: { uri }, position: { line: 2, character: 13 } }, true);
+assert.deepEqual(hover.dynlexVariable, {
+  name: "counter", uri, range: { start: { line: 1, character: 4 }, end: { line: 1, character: 11 } }
+}, "A paused hover must identify the declaration in the debugger's frame");
+console.log("WebAssembly variable hovers include the declaration URI and range.");

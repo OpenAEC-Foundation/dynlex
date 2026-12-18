@@ -38,13 +38,18 @@ class ProgramExit extends WebAssembly.RuntimeError {
   }
 }
 
-// A program can return from main or explicitly terminate inside an embedded child.
+function exitStatus(error) {
+  if (error instanceof ProgramExit) return error.status;
+  throw error;
+}
+
+// Debugger entry points may suspend before exiting a child program.
 export function runProgramEntry(main) {
   try {
-    return main();
+    const result = main();
+    return result instanceof Promise ? result.catch(exitStatus) : result;
   } catch (error) {
-    if (error instanceof ProgramExit) return error.status;
-    throw error;
+    return exitStatus(error);
   }
 }
 

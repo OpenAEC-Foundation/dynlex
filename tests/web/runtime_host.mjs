@@ -98,6 +98,7 @@ assert.throws(() => env.dynlex_host_exit(7), /status 7/i);
 assert.equal(runProgramEntry(() => 17), 17);
 assert.equal(runProgramEntry(() => env.dynlex_host_exit(0)), 0);
 assert.equal(runProgramEntry(() => env.dynlex_host_exit(17)), 17);
+assert.equal(await runProgramEntry(async () => env.dynlex_host_exit(17)), 17);
 const trap = new WebAssembly.RuntimeError("test trap");
 assert.throws(() => runProgramEntry(() => { throw trap; }), error => error === trap);
 
