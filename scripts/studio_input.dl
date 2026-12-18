@@ -70,8 +70,8 @@ to [report replay failure] {string:reason}:
     report replay step (formatted "Saved {screenshot}")
     exit the program with status 1
 
-# Studio reserves two digits and a separator beside these short programs.
-the Studio gutter offset means: 33
+# Studio reserves two digits, a fold control and a separator beside these short programs.
+the Studio gutter offset means: 49
 
 # Check painted text in the browser, including canvas-rendered menus.
 to get [text is visible at] {integer:x} [by] {integer:y} [above] {integer:threshold}:
