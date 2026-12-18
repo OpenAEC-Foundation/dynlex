@@ -8,6 +8,7 @@
 #include "pattern/pattern_tree/patternElement.h"
 #include "patternTreeNode.h"
 #include "runProgram.h"
+#include "sourceFile.h"
 #include "sourceIdentity.h"
 #include "sourceTransform.h"
 #include "syntaxConfig.h"
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <set>
 #include <sstream>
 #include <tuple>
@@ -328,7 +330,7 @@ void collectNextLiteralSuggestions(
 		literalEdit.newText = literal;
 		addCompletionItem(
 			items, seen, literal, CompletionItemKind::Keyword, std::string(detailPrefix), literal,
-			std::string(sortPrefix) + literal, std::move(literalEdit)
+			std::string(sortPrefix) + "2" + literal, std::move(literalEdit)
 		);
 	}
 }
@@ -621,6 +623,8 @@ void addKeywordCompletions(
 
 #include "completion_suggestions.inl"
 
+#include "completion_usage.inl"
+
 std::string getLinePrefixFromFile(const std::string &path, int zeroBasedLine, int zeroBasedCharacter) {
 	std::ifstream file(path);
 	if (!file) {
@@ -673,20 +677,22 @@ CompletionList collectCompletions(const CompletionContext &context) {
 
 	std::string matchPrefix = normalizeCompletionWhitespace(trimLeft(context.linePrefix));
 	// A one-letter result can gain templates when the second letter arrives.
-	if (context.snippets) {
+	if (context.document) {
 		auto prefix = splitCompletionPrefix(matchPrefix);
 		result.isIncomplete = prefix.partial && prefix.partial->text.size() == 1;
 	}
 	collectMatcherFrontierCompletions(SectionType::Function, "function pattern", context, matchPrefix, items, seenLabels);
 	collectMatcherFrontierCompletions(SectionType::Section, "section pattern", context, matchPrefix, items, seenLabels);
+	if (context.document && matchPrefix.size() >= 2)
+		applyDocumentUsage(context, matchPrefix, syntax, items, seenLabels);
 
 	// With the rest of the line already in place, prefer a local value over
 	// alternative continuations.
-	if (context.beforeSuffix) {
+	if (context.snippets && context.beforeSuffix) {
 		for (auto &item : items) {
 			if (item.sortText && item.sortText->starts_with("1_"))
 				(*item.sortText)[0] = '3';
-			else if (item.sortText && item.sortText->starts_with("0_"))
+			else if (item.sortText && item.sortText->starts_with("0_") && !item.sortText->starts_with("0_0"))
 				(*item.sortText)[0] = '4';
 		}
 	}

@@ -573,8 +573,9 @@ CompletionList DynLexServer::onCompletion(const TextDocumentPositionParams &para
 	auto context = makeCompletionContext(
 		completionContext, params.textDocument.uri, line, workspaceRootPath, params.position.line, character
 	);
-	context.beforeSuffix = snippetSupport && static_cast<size_t>(character) < line.size();
-	context.snippets = snippetSupport && !context.beforeSuffix;
+	context.document = docIt->second.get();
+	context.beforeSuffix = static_cast<size_t>(character) < line.size();
+	context.snippets = snippetSupport;
 	return editorCompletions(*docIt->second, collectCompletions(context));
 }
 

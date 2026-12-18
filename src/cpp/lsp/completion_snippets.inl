@@ -26,9 +26,10 @@ struct PatternSnippet {
 	}
 };
 
-void collectPatternSnippets(
-	PatternTreeNode *start, std::string_view literal, SectionType type, const CompletionContext &context,
-	const SourceFile &source, const Range &replacement, std::vector<CompletionItem> &items, std::set<std::string> &seen
+void collectPatternCompletions(
+	PatternTreeNode *start, std::string_view literal, std::string_view ordinary, SectionType type,
+	const CompletionContext &context, const SourceFile &source, std::string_view sortPrefix, const Range &replacement,
+	std::vector<CompletionItem> &items, std::set<std::string> &seen
 ) {
 	const bool section = type == SectionType::Section;
 	// Bound expansion of patterns with many independent choices. Visit short
@@ -45,8 +46,20 @@ void collectPatternSnippets(
 		if (snippet.label.size() > 96)
 			continue;
 
-		// Completing a bare trailing argument adds no useful text. Keep the
-		// ordinary token completion in that case.
+		// A choice between an argument and another word ends the ordinary
+		// token edit. Offer the longer literal paths alongside that edit.
+		if (!snippet.fields && snippet.label.find(' ') < snippet.label.size() - 1 &&
+			(nodeAcceptsArgument(node, source) || nodeHasVisibleDefinition(node, source))) {
+			std::string label = snippet.label;
+			if (label.back() == ' ')
+				label.pop_back();
+			if (snippet.label != ordinary)
+				addCompletionItem(
+					items, seen, label, CompletionItemKind::Keyword, "pattern phrase", snippet.label,
+					std::string(sortPrefix) + "2" + label, TextEdit{replacement, snippet.label}
+				);
+		}
+
 		if (snippet.fields && (section || snippet.literalAfterField) && nodeHasVisibleDefinition(node, source)) {
 			PatternSnippet edit = snippet;
 			if (section)
@@ -54,7 +67,7 @@ void collectPatternSnippets(
 			edit.insertion += "$0";
 			// Prefer a short section header, then fewer fields and more saved
 			// literal characters. Keep ordinary function completions available.
-			std::string rank = section ? "0_0" : "0_~";
+			std::string rank = section ? "0_1" : "0_3";
 			rank += std::to_string(snippet.fields);
 			rank += std::to_string(100 + snippet.firstField);
 			rank += std::to_string(199 - snippet.label.size());
@@ -64,7 +77,7 @@ void collectPatternSnippets(
 			);
 		}
 
-		if (snippet.fields < 9) {
+		if (context.snippets && snippet.fields < 9) {
 			for (PatternTreeNode *child : {node->argumentChild, node->argumentPackChild}) {
 				if (child) {
 					auto next = snippet;

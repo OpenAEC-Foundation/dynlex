@@ -88,13 +88,15 @@ PartialMatches collectPartialLiteralSuggestions(
 		if (!literal.starts_with(partial) || !subtreeHasVisibleDefinition(child, sourceFile))
 			continue;
 		matches.any = true;
-		if (context.snippets && partial.size() >= 2 && std::isalpha(static_cast<unsigned char>(partial.front()))) {
-			collectPatternSnippets(
-				child, literal, type, context, sourceFile,
+		std::string suggestion = extendLiteralSuggestion(literal, child);
+		if (partial.size() >= 2 && std::isalpha(static_cast<unsigned char>(partial.front())) &&
+			(!context.beforeSuffix ||
+			 (sortPrefix == "1_" && context.document->getLine(context.line).substr(context.character).starts_with(' ')))) {
+			collectPatternCompletions(
+				child, literal, suggestion, type, context, sourceFile, sortPrefix,
 				makeRange(context.line, context.character - static_cast<int>(partial.size()), context.character), items, seen
 			);
 		}
-		std::string suggestion = extendLiteralSuggestion(literal, child);
 		if (literal.size() == partial.size()) {
 			matches.exact = true;
 			if (suggestion == literal)
@@ -110,7 +112,7 @@ PartialMatches collectPartialLiteralSuggestions(
 		textEdit.newText = literal;
 		addCompletionItem(
 			items, seen, literal, CompletionItemKind::Keyword, std::string(detailPrefix), literal,
-			std::string(sortPrefix) + literal, std::move(textEdit)
+			std::string(sortPrefix) + "2" + literal, std::move(textEdit)
 		);
 	}
 	return matches;

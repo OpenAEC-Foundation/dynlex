@@ -98,13 +98,14 @@ console.log("WebAssembly source reads preserve current workspace bytes, open ali
 
 const snippetSupport = {textDocument: {completion: {completionItem: {snippetSupport: true}}}};
 const definitions = 'import lib/std.dl\nto ferry {cargo} across {river}: print line cargo\nset trips to 3\n';
-function complete(line, character, capabilities) {
-  initialize(definitions + "print line trips\n", {}, capabilities);
+function complete(line, character, capabilities, history = "") {
+  initialize(definitions + history + "print line trips\n", {}, capabilities);
   assert.deepEqual(result().diagnostics.filter(diagnostic => diagnostic.severity === 1), []);
-  send("dynlex/activeCursorChanged", {clientId: "snippets", uri, version: 1, position: {line: 3, character: 0}});
+  const row = 3 + history.split("\n").length - 1;
+  send("dynlex/activeCursorChanged", {clientId: "snippets", uri, version: 1, position: {line: row, character: 0}});
   send("textDocument/didChange", {textDocument: {uri, version: ++version},
-    contentChanges: [{range: {start: {line: 3, character: 0}, end: {line: 3, character: 16}}, text: line}]});
-  return send("textDocument/completion", {textDocument: {uri}, position: {line: 3, character}}, true).items;
+    contentChanges: [{range: {start: {line: row, character: 0}, end: {line: row, character: 16}}, text: line}]});
+  return send("textDocument/completion", {textDocument: {uri}, position: {line: row, character}}, true).items;
 }
 assert(!complete("loo", 3, {}).some(item => item.insertTextFormat === 2));
 const loops = complete("loo", 3, snippetSupport);
@@ -123,4 +124,32 @@ const field = complete("loop  times:", 5, snippetSupport).toSorted((a, b) => a.s
 assert.equal(field[0].label, "trips");
 assert(!field[0].command, "A completed value would steal the next Tab");
 assert(!complete("loo  times:", 3, snippetSupport).some(item => item.insertTextFormat === 2));
-console.log("Snippet completions follow visible patterns and retain argument suggestions.");
+const ranked = (prefix, history = "") => complete(prefix, prefix.length, snippetSupport, history)
+  .sort((a, b) => a.sortText.localeCompare(b.sortText));
+const phrase = ranked("prin").find(item => item.label === "print line");
+assert.equal(phrase?.textEdit.newText, "print line ");
+assert.equal(ranked("pri", 'print line 1\nprint line 2\n')[0].label, "print line");
+const usage = "set x to 2\nloop trips times: print line 1\nloop x times: print line 2\nloop x times: print line 3\n";
+const concrete = ranked("loo", usage);
+assert.equal(concrete[0].label, "loop x times");
+assert.equal(concrete[0].textEdit.newText, "loop x times:");
+assert(!concrete[0].command);
+assert(concrete.some(item => item.label === "loop {} times"));
+assert.equal(ranked("loop x", usage)[0].textEdit.newText, "x times:");
+assert.equal(ranked("fer", "ferry trips across trips\nferry trips across trips\n")[0].label, "ferry trips across trips");
+assert(!ranked("loo", "# loop trips times:\n# loop trips times:\n").some(item => item.label === "loop trips times"));
+assert(!ranked("loo", "loop trips times: print line 1\n").some(item => item.label === "loop trips times"));
+const nested = complete("loop fer times:", 8, snippetSupport);
+assert.equal(nested.find(item => item.label === "ferry {} across {}")?.textEdit.newText, "ferry $1 across $2$0");
+const expressions = 'to get twice {value} plus one: return (value * 2) + 1\n' +
+  'loop twice trips plus one times: print line 1\nloop twice trips plus one times: print line 2\n';
+const inner = complete("loop twi times:", 8, snippetSupport, expressions)
+  .sort((a, b) => a.sortText.localeCompare(b.sortText));
+assert.equal(inner[0].textEdit.newText, "twice trips plus one");
+assert.equal(inner[0].textEdit.range.start.character, 5);
+assert(inner.some(item => item.label === "twice {} plus one"));
+assert.equal(complete("loop  times:", 5, snippetSupport, usage).sort((a,b) => a.sortText.localeCompare(b.sortText))[0].label, "x");
+assert(!ranked("loo", "to local {hidden}:\n    loop hidden times: print line 1\n    loop hidden times: print line 2\n")
+  .some(item => item.label === "loop hidden times"));
+assert(!ranked("loop trips times: pri", "loop trips times: print line 2\n").some(item => item.label === "loop trips times"));
+console.log("Verified multiword, nested and usage-ranked pattern completions.");

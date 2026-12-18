@@ -8,6 +8,8 @@ struct CodeLine;
 
 namespace lsp {
 
+struct SourceFile;
+
 struct CompletionContext {
 	ParseContext *parseContext{};
 	std::string uri;
@@ -16,6 +18,7 @@ struct CompletionContext {
 	int line = 0;
 	int character = 0;
 	CodeLine *logicalLine{};
+	const SourceFile *document{};
 	bool snippets = false;
 	bool beforeSuffix = false;
 };

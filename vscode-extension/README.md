@@ -13,7 +13,11 @@ VSCodium, and other compatible editors.
   imported, type `loo` and accept `loop {} times`. Fill the count or choose
   a suggested variable. Tab and Shift+Tab move between fields when the
   suggestion list is closed. The language server also derives templates
-  from visible patterns in your project.
+  from visible patterns in your project. Type `prin` to see longer phrases
+  such as `print line`. After two nearby uses of `loop x times:`, type `loo`
+  to reuse the whole header while `x` is visible. You can also accept a
+  nested expression template in a field. Document-based suggestions use
+  the current buffer, with no separate history file.
 
 ## Requirements
 
