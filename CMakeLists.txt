@@ -124,7 +124,7 @@ set(DYNLEX_REQUIRED_LLVM_VERSION "${DYNLEX_LLVM_MAJOR}")
 
 find_package(LLVM REQUIRED CONFIG)
 if(NOT LLVM_ENABLE_RTTI)
-    # LLVM's ValueMap callback subclasses must use the library's RTTI setting.
+    # LLVM's ValueMap callbacks and ErrorInfo subclasses need its RTTI setting.
     # Other compiler files use RTTI for DynLex's own section hierarchy.
     if(MSVC)
         set(DYNLEX_LLVM_NO_RTTI_FLAG /GR-)
@@ -134,6 +134,7 @@ if(NOT LLVM_ENABLE_RTTI)
     set_property(SOURCE
         src/cpp/compiler/incrementalCompilation.cpp
         src/cpp/compiler/incrementalModulePartition.cpp
+        src/cpp/compiler/numericLiteral.cpp
         src/cpp/compiler/codegen/llvmOptimizer.cpp
         APPEND PROPERTY COMPILE_OPTIONS ${DYNLEX_LLVM_NO_RTTI_FLAG}
     )
