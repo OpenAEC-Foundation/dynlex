@@ -70,6 +70,9 @@ to [report replay failure] {string:reason}:
     report replay step (formatted "Saved {screenshot}")
     exit the program with status 1
 
+# Studio reserves two digits and a separator beside these short programs.
+the Studio gutter offset means: 33
+
 # Check painted text in the browser, including canvas-rendered menus.
 to get [text is visible at] {integer:x} [by] {integer:y} [above] {integer:threshold}:
     return text is visible across 24 pixels at x by y above threshold
@@ -97,7 +100,7 @@ to [wait for Studio]:
     report replay step "Waiting for Studio"
     # Looking up windows while Chrome is replacing its startup windows can
     # race X_GetWindowAttributes. Wait for content before focusing the app.
-    wait for "the example program" at 128 by 246 above 125
+    wait for "the example program" at (128 + the Studio gutter offset) by 246 above 125
     ignore the replay output of (the test command for "xdotool" in "." with "search", "--onlyvisible", "--name", "DynLex Studio" and "windowfocus")
     resize Studio to 1280 by 900
 
@@ -160,8 +163,8 @@ to [type] {C string:text} [deliberately as] {a pointer to a Studio typist:writer
     type text as writer with interval (writer's interval * 2)
 
 to [accept print line at row] {integer:y}:
-    wait for a suggestion at 70 by y
+    wait for a suggestion at (70 + the Studio gutter offset) by y
     press "Tab"
-    wait for a suggestion at 112 by y
-    click at 112 by y
+    wait for a suggestion at (112 + the Studio gutter offset) by y
+    click at (112 + the Studio gutter offset) by y
     move away from the code

@@ -12,7 +12,7 @@ to [calculate concert proceeds with] {a pointer to a Studio typist:writer}:
     start a new line
     # Break the unfinished line, indent, then undo both edits and resume typing.
     type "pr" as writer
-    wait for a suggestion at 70 by 347
+    wait for a suggestion at (70 + the Studio gutter offset) by 347
     start a new line
     press "Tab"
     press "ctrl+z"
@@ -21,7 +21,7 @@ to [calculate concert proceeds with] {a pointer to a Studio typist:writer}:
     accept print line at row 347
     resize Studio to 390 by 844
     # There is no source below the caret yet. A row here is a stray menu.
-    if text is visible at 30 by 404 above 160:
+    if text is visible at (30 + the Studio gutter offset) by 404 above 160:
         report replay failure "An unrelated completion list opened after 'print line'."
     type "(attendance * " as writer
     type "admission) - " as writer

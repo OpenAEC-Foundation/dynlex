@@ -13,7 +13,7 @@ to get [the streaming replay child for] {process command:command}:
 
 to [edit the example for] {string:scenario} [with] {a pointer to a Studio typist:writer}:
     wait for Studio
-    click at 126 by 246
+    click at (126 + the Studio gutter offset) by 246
     move away from the code
     press "Home"
     press "shift+End"

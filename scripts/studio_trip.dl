@@ -22,8 +22,8 @@ to [observe suggestions for] {string:word} [through letter] {integer:count}:
 to [split the rental in Studio with] {a pointer to a Studio typist:writer}:
     if writer's observes suggestions:
         type "s" as writer
-        # The caret follows the s at x=40. Only the inline suffix is to its right.
-        wait for "inline set" at 44 by 246 above 95
+        # Sample just to the right of the caret after the initial s.
+        wait for "inline set" at (44 + the Studio gutter offset) by 246 above 95
         if text is visible across 420 pixels at 20 by 278 above 190:
             report replay failure "A first-letter prediction opened a menu."
         report replay step "Inline prediction after s, accepting with Tab"
@@ -61,7 +61,7 @@ to [split the rental in Studio with] {a pointer to a Studio typist:writer}:
     expect output "160" using Copy at 1063 by 191
 
     resize Studio to 390 by 844
-    click at 162 by 326
+    click at (162 + the Studio gutter offset) by 326
     press "BackSpace"
     type "8" deliberately as writer
     dismiss suggestions
