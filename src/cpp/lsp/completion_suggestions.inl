@@ -75,8 +75,9 @@ void appendPatternFrontiers(
 }
 
 PartialMatches collectPartialLiteralSuggestions(
-	PatternTreeNode *node, std::string_view partial, std::vector<CompletionItem> &items, std::set<std::string> &seen,
-	std::string_view detailPrefix, std::string_view sortPrefix, const SourceFile &sourceFile, const CompletionContext &context
+	PatternTreeNode *node, SectionType type, std::string_view partial, std::vector<CompletionItem> &items,
+	std::set<std::string> &seen, std::string_view detailPrefix, std::string_view sortPrefix, const SourceFile &sourceFile,
+	const CompletionContext &context
 ) {
 	PartialMatches matches;
 	if (!node)
@@ -87,6 +88,12 @@ PartialMatches collectPartialLiteralSuggestions(
 		if (!literal.starts_with(partial) || !subtreeHasVisibleDefinition(child, sourceFile))
 			continue;
 		matches.any = true;
+		if (context.snippets && partial.size() >= 2 && std::isalpha(static_cast<unsigned char>(partial.front()))) {
+			collectPatternSnippets(
+				child, literal, type, context, sourceFile,
+				makeRange(context.line, context.character - static_cast<int>(partial.size()), context.character), items, seen
+			);
+		}
 		std::string suggestion = extendLiteralSuggestion(literal, child);
 		if (literal.size() == partial.size()) {
 			matches.exact = true;
@@ -174,15 +181,15 @@ void collectMatcherFrontierCompletions(
 	PartialMatches matches;
 	visitCompletionFrontiers(context, sectionType, prefix.committed, [&](const MatcherFrontier &frontier) {
 		PartialMatches current = collectPartialLiteralSuggestions(
-			frontier.node, prefix.partial->text, items, seenLabels, std::string(detailPrefix) + " token", "0_", *sourceFile,
-			context
+			frontier.node, sectionType, prefix.partial->text, items, seenLabels, std::string(detailPrefix) + " token", "0_",
+			*sourceFile, context
 		);
 		if (nodeAcceptsArgument(frontier.node, *sourceFile)) {
 			PatternTreeNode *functionRoot = context.parseContext->patternTrees[(int)SectionType::Function];
 			requireCompilerInvariant(functionRoot != nullptr, "completion substitution requires a function pattern tree");
 			current.include(collectPartialLiteralSuggestions(
-				functionRoot, prefix.partial->text, items, seenLabels, "function pattern substitution", "1_", *sourceFile,
-				context
+				functionRoot, SectionType::Function, prefix.partial->text, items, seenLabels, "function pattern substitution",
+				"1_", *sourceFile, context
 			));
 			auto names = variableNames;
 			names.insert(frontier.acceptedVariables.begin(), frontier.acceptedVariables.end());

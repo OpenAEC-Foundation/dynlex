@@ -16,6 +16,8 @@ struct CompletionContext {
 	int line = 0;
 	int character = 0;
 	CodeLine *logicalLine{};
+	bool snippets = false;
+	bool beforeSuffix = false;
 };
 
 CompletionContext makeCompletionContext(

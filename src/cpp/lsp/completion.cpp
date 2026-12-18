@@ -261,7 +261,8 @@ std::set<std::string> visibleVariableNames(const CompletionContext &context) {
 
 void addCompletionItem(
 	std::vector<CompletionItem> &items, std::set<std::string> &seen, std::string label, CompletionItemKind kind,
-	std::string detail = {}, std::string insertText = {}, std::string sortText = {}, std::optional<TextEdit> textEdit = {}
+	std::string detail = {}, std::string insertText = {}, std::string sortText = {}, std::optional<TextEdit> textEdit = {},
+	bool continuePattern = true
 ) {
 	if (label.empty() || !seen.insert(label).second) {
 		return;
@@ -272,7 +273,7 @@ void addCompletionItem(
 	item.kind = kind;
 	// Accepting a completion is an edit, not a typed trigger character. Both editor
 	// clients use this command to continue through the pattern's next argument or literal.
-	if (kind != CompletionItemKind::File) {
+	if (kind != CompletionItemKind::File && continuePattern) {
 		item.command = Command{"Continue completion", "editor.action.triggerSuggest"};
 	}
 	if (!detail.empty()) {
@@ -344,6 +345,10 @@ void collectVariableSuggestions(
 ) {
 	if (!nodeAcceptsArgument(node, sourceFile))
 		return;
+	// Reopening suggestions on a completed value would steal the next Tab.
+	const bool terminal =
+		context.beforeSuffix || (context.snippets && (nodeHasVisibleDefinition(node->argumentChild, sourceFile) ||
+													  nodeHasVisibleDefinition(node->argumentPackChild, sourceFile)));
 	for (const std::string &name : variableNames) {
 		if (!name.starts_with(partial))
 			continue;
@@ -351,7 +356,9 @@ void collectVariableSuggestions(
 		size_t replacedCharacters = replacementLength.value_or(partial.size());
 		textEdit.range = makeRange(context.line, context.character - static_cast<int>(replacedCharacters), context.character);
 		textEdit.newText = name;
-		addCompletionItem(items, seen, name, CompletionItemKind::Variable, "variable", name, "2_" + name, std::move(textEdit));
+		addCompletionItem(
+			items, seen, name, CompletionItemKind::Variable, "variable", name, "2_" + name, std::move(textEdit), !terminal
+		);
 	}
 }
 
@@ -610,6 +617,8 @@ void addKeywordCompletions(
 
 #include "completion_prefix.inl"
 
+#include "completion_snippets.inl"
+
 #include "completion_suggestions.inl"
 
 std::string getLinePrefixFromFile(const std::string &path, int zeroBasedLine, int zeroBasedCharacter) {
@@ -663,9 +672,24 @@ CompletionList collectCompletions(const CompletionContext &context) {
 	}
 
 	std::string matchPrefix = normalizeCompletionWhitespace(trimLeft(context.linePrefix));
+	// A one-letter result can gain templates when the second letter arrives.
+	if (context.snippets) {
+		auto prefix = splitCompletionPrefix(matchPrefix);
+		result.isIncomplete = prefix.partial && prefix.partial->text.size() == 1;
+	}
 	collectMatcherFrontierCompletions(SectionType::Function, "function pattern", context, matchPrefix, items, seenLabels);
 	collectMatcherFrontierCompletions(SectionType::Section, "section pattern", context, matchPrefix, items, seenLabels);
 
+	// With the rest of the line already in place, prefer a local value over
+	// alternative continuations.
+	if (context.beforeSuffix) {
+		for (auto &item : items) {
+			if (item.sortText && item.sortText->starts_with("1_"))
+				(*item.sortText)[0] = '3';
+			else if (item.sortText && item.sortText->starts_with("0_"))
+				(*item.sortText)[0] = '4';
+		}
+	}
 	return result;
 }
 

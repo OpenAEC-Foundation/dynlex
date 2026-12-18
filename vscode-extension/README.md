@@ -9,6 +9,11 @@ VSCodium, and other compatible editors.
 - **Diagnostics**: Real-time error and warning reporting as you type
 - **Go to Definition**: Navigate to variable and pattern definitions (F12 or Ctrl+Click)
 - **Incremental Sync**: Efficient document synchronization on every keystroke
+- **Pattern completions** use VS Code snippet fields. With `lib/std.dl`
+  imported, type `loo` and accept `loop {} times`. Fill the count or choose
+  a suggested variable. Tab and Shift+Tab move between fields when the
+  suggestion list is closed. The language server also derives templates
+  from visible patterns in your project.
 
 ## Requirements
 

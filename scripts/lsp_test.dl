@@ -7,8 +7,11 @@ to get [the test URI for] {string:path}:
     return converted's value
 
 to get [the test LSP client for] {string:server} [in] {string:root}:
-    set command to the test command for server in root with "--stdio"
     set capabilities to a new JSON-RPC object
+    return the test LSP client for server in root advertising capabilities
+
+to get [the test LSP client for] {string:server} [in] {string:root} [advertising] {a pointer to a JSON value:capabilities}:
+    set command to the test command for server in root with "--stdio"
     set started to the result of starting an LSP client using command rooted at (the test URI for root) with capabilities waiting up to 10000 milliseconds
     free capabilities
     check tool result (started succeeded) reporting (started's error message)

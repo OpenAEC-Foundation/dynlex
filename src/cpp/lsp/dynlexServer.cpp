@@ -71,6 +71,7 @@ DynLexServer::DynLexServer(std::unique_ptr<Transport> transport) : LanguageServe
 DynLexServer::~DynLexServer() = default;
 
 InitializeResult DynLexServer::onInitialize(const InitializeParams &params) {
+	snippetSupport = params.snippetSupport;
 	analysisProfiles = parseAnalysisProfiles(params.initializationOptions);
 	for (auto &[_, results] : analysisResults)
 		for (auto &result : results)
@@ -569,11 +570,12 @@ CompletionList DynLexServer::onCompletion(const TextDocumentPositionParams &para
 	ParseContext *completionContext = findCompletionContextFor(params.textDocument.uri);
 	std::string_view line = docIt->second->getLine(params.position.line);
 	int character = byteColumn(line, params.position.character);
-	return editorCompletions(
-		*docIt->second, collectCompletions(makeCompletionContext(
-							completionContext, params.textDocument.uri, line, workspaceRootPath, params.position.line, character
-						))
+	auto context = makeCompletionContext(
+		completionContext, params.textDocument.uri, line, workspaceRootPath, params.position.line, character
 	);
+	context.beforeSuffix = snippetSupport && static_cast<size_t>(character) < line.size();
+	context.snippets = snippetSupport && !context.beforeSuffix;
+	return editorCompletions(*docIt->second, collectCompletions(context));
 }
 
 PatternFrontierList DynLexServer::onPatternFrontier(const TextDocumentPositionParams &params) {

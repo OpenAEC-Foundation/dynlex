@@ -56,6 +56,7 @@ class DynLexServer : public LanguageServer {
 	std::vector<ParseContext::Options> analysisProfiles{ParseContext::Options{}};
 	std::unordered_map<std::string, std::unique_ptr<TextDocument>> compiledDocuments;
 	std::string workspaceRootPath;
+	bool snippetSupport = false;
 	std::unordered_map<std::string, CursorState> activeCursors;
 	std::unordered_map<std::string, std::unordered_map<int, LockedLineState>> lockedLinesByUri;
 

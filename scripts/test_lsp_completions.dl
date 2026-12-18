@@ -1,4 +1,5 @@
 import ./lsp_test.dl
+import lib/json_builders.dl
 import lib/sort.dl
 
 to get [the completion index of] {string:label} [in items] {a pointer to a JSON value:items}:
@@ -113,6 +114,7 @@ to [test editor completion edits in] {string:directory} [starting at] {C string:
 
 to [test editor completions] {string:server} [in] {string:project}:
     set root to project + "/tests/lsp/"
+    check pattern snippets with server in project at (root + "completions/main.dl")
     test editor completion edits in (root + "completions") starting at "set previous to 5" with cursor "completion-regression" using server server in project
     test editor completion edits in (root + "completion_substitutions") starting at "get sheep in" with cursor "completion-substitution-regression" using server server in project
     set path to root + "pattern_frontier_numeric/main.dl"
@@ -128,4 +130,36 @@ to [test editor completions] {string:server} [in] {string:project}:
     check editor continuations at (the length of "set x to") on line 4 in path against example using client
     free parsed
     free lines
+    finish LSP test using client
+
+to [check pattern snippets with] {string:server} [in] {string:project} [at] {string:path}:
+    set item to a JSON object containing [JSON flag "snippetSupport" is true]
+    set completion to a JSON object containing [JSON child "completionItem" is item]
+    set document to a JSON object containing [JSON child "completion" is completion]
+    set capabilities to a JSON object containing [JSON child "textDocument" is document]
+    set client to the test LSP client for server in project advertising capabilities
+    open test LSP document path containing (the test file contents at path) using client
+    send test cursor "templates" at version 1 on line 4 column 0 in path using client
+    send ranged test edit to path at version 2 on line 4 from 0 to 17 with "loo" using client
+    set result to the test LSP result of "textDocument/completion" at line 4 column 3 in path using client
+    set items to the JSON member named "items" in result
+    set index to the completion index of "loop {} times" in items items
+    check tool result (index >= 0) reporting (the compact JSON form of items)
+    set template to the JSON value at index index in items
+    check tool result ((the JSON number named "insertTextFormat" in template) = 2) reporting "A snippet must advertise numbered stops"
+    set edit to the JSON member named "textEdit" in template
+    check tool result ((the JSON text named "newText" in edit) = "loop $1 times:$0") reporting (the compact JSON form of edit)
+    free result
+    send ranged test edit to path at version 3 on line 4 from 0 to 3 with "loop  times:" using client
+    set result to the test LSP result of "textDocument/completion" at line 4 column 5 in path using client
+    set items to the JSON member named "items" in result
+    set index to the completion index of "existing" in items items
+    check tool result (index >= 0) reporting "Variable missing from a snippet field"
+    check tool result ((the JSON value at index index in items) lacks JSON member named "command") reporting "Accepting a value should release Tab"
+    free result
+    send ranged test edit to path at version 4 on line 4 from 0 to 12 with "ge" using client
+    set result to the test LSP result of "textDocument/completion" at line 4 column 2 in path using client
+    set items to the JSON member named "items" in result
+    check tool result ((the completion index of "get {} in the boat" in items items) >= 0) reporting "Imported pattern did not produce a template"
+    free result
     finish LSP test using client

@@ -7,6 +7,14 @@ const test = require('node:test');
 const extensionRoot = path.resolve(__dirname, '..');
 const manifest = require('../package.json');
 
+test('a blank body keeps the indentation introduced by a section header', () => {
+    const config = require(path.join(extensionRoot, manifest.contributes.languages[0].configuration));
+    const { increaseIndentPattern, decreaseIndentPattern } = config.indentationRules;
+    assert.match('loop trips times:', new RegExp(increaseIndentPattern));
+    assert.doesNotMatch('    ', new RegExp(decreaseIndentPattern));
+    assert.match('    )', new RegExp(decreaseIndentPattern));
+});
+
 test('nested call colors use the shared palette and stay scoped to DynLex', () => {
     const colors = require('../../shared/call-colors.json');
     const rules = manifest.contributes.configurationDefaults['editor.semanticTokenColorCustomizations'].rules;

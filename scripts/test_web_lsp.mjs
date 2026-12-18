@@ -27,11 +27,11 @@ function send(method, params, request = false) {
 function imports(files) {
   assert.equal(module.ccall("dynlex_web_set_import_sources", "number", ["string"], [JSON.stringify(files)]), 0);
 }
-function initialize(text, files = {}) {
+function initialize(text, files = {}, capabilities = {}) {
   module.ccall("dynlex_web_init", null, [], []);
   imports(files);
   notifications = [];
-  send("initialize", { rootUri: "file:///workspace", capabilities: {}, initializationOptions: { dynlex: {
+  send("initialize", { rootUri: "file:///workspace", capabilities, initializationOptions: { dynlex: {
     analysisProfiles: [{ target: "cpu" }, { target: "spirv", shaderStage: "fragment" }],
   } } }, true);
   send("initialized", {});
@@ -95,3 +95,32 @@ delete files["helper.dl"];
 imports(files);
 assert.equal(read(helperUri), null, "A deleted workspace source returned stale text");
 console.log("WebAssembly source reads preserve current workspace bytes, open aliases and partial imports.");
+
+const snippetSupport = {textDocument: {completion: {completionItem: {snippetSupport: true}}}};
+const definitions = 'import lib/std.dl\nto ferry {cargo} across {river}: print line cargo\nset trips to 3\n';
+function complete(line, character, capabilities) {
+  initialize(definitions + "print line trips\n", {}, capabilities);
+  assert.deepEqual(result().diagnostics.filter(diagnostic => diagnostic.severity === 1), []);
+  send("dynlex/activeCursorChanged", {clientId: "snippets", uri, version: 1, position: {line: 3, character: 0}});
+  send("textDocument/didChange", {textDocument: {uri, version: ++version},
+    contentChanges: [{range: {start: {line: 3, character: 0}, end: {line: 3, character: 16}}, text: line}]});
+  return send("textDocument/completion", {textDocument: {uri}, position: {line: 3, character}}, true).items;
+}
+assert(!complete("loo", 3, {}).some(item => item.insertTextFormat === 2));
+const loops = complete("loo", 3, snippetSupport);
+const loop = loops.find(item => item.label === "loop {} times");
+assert(loop, JSON.stringify(loops));
+assert.equal(loop.insertTextFormat, 2);
+assert.equal(loop.textEdit.newText, "loop $1 times:$0");
+assert.equal(loop.command.command, "editor.action.triggerSuggest");
+assert.deepEqual(loop.textEdit.range, {start: {line: 3, character: 0}, end: {line: 3, character: 3}});
+assert.equal(loops.toSorted((a, b) => a.sortText.localeCompare(b.sortText))[0], loop);
+const custom = complete("fer", 3, snippetSupport).find(item => item.label === "ferry {} across {}");
+assert.equal(custom.textEdit.newText, "ferry $1 across $2$0");
+const last = complete("ferry trips across tri", 22, snippetSupport).find(item => item.label === "trips");
+assert(!last.command, "A final argument also needs to release Tab");
+const field = complete("loop  times:", 5, snippetSupport).toSorted((a, b) => a.sortText.localeCompare(b.sortText));
+assert.equal(field[0].label, "trips");
+assert(!field[0].command, "A completed value would steal the next Tab");
+assert(!complete("loo  times:", 3, snippetSupport).some(item => item.insertTextFormat === 2));
+console.log("Snippet completions follow visible patterns and retain argument suggestions.");

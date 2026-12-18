@@ -193,6 +193,8 @@ inline void to_json(Json &j, const CompletionItem &item) {
 	j = Json{{"label", item.label}};
 	if (item.kind) {
 		j["kind"] = static_cast<int>(*item.kind);
+		if (*item.kind == CompletionItemKind::Snippet)
+			j["insertTextFormat"] = 2;
 	}
 	if (item.detail) {
 		j["detail"] = *item.detail;
@@ -457,12 +459,15 @@ inline void from_json(const Json &j, CodeActionParams &p) {
 
 // Initialize params (simplified)
 struct InitializeParams {
+	bool snippetSupport = false;
 	std::optional<int> processId;
 	std::optional<std::string> rootUri;
 	std::optional<Json> initializationOptions;
 };
 
 inline void from_json(const Json &j, InitializeParams &p) {
+	const Json::json_pointer snippets("/capabilities/textDocument/completion/completionItem/snippetSupport");
+	p.snippetSupport = j.contains(snippets) && j.at(snippets) == true;
 	if (j.contains("processId") && !j.at("processId").is_null()) {
 		p.processId = j.at("processId").get<int>();
 	}
