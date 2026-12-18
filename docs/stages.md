@@ -1222,6 +1222,14 @@ record. Global variables carry the resulting debug expressions. Entering a new
 generated function clears the caller's instruction location, so an empty or
 fully folded body cannot inherit the caller's debug scope.
 
+Browser execution debugging records the authored pattern in each frame before
+encoding its LLVM symbol. At each stop, the compiler describes the visible
+declarations with source ranges, initialization state, storage addresses and
+indices into a table of concrete types. The table carries the same user-facing
+type descriptions as diagnostics alongside the layout required to read memory.
+The debugger reads values from that layout and passes the description through
+to the inspector and paused hovers, including for lazily expanded children.
+
 Every generated function has one return cleanup exit. Its initialized owning slots are
 released in reverse registration order after the whole body has been generated, including
 subject slots introduced after an earlier return site. A loop can initialize such a slot

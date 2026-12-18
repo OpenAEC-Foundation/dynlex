@@ -153,7 +153,8 @@ llvm::Function *generateSpecializedFunction(
 	llvm::FunctionType *funcType = llvm::FunctionType::get(returnType, paramTypes, false);
 
 	// Name includes type signature for uniqueness
-	std::string funcName = getPatternName(section);
+	const std::string patternName = getPatternName(section);
+	std::string funcName = encodePatternSymbol(patternName);
 	for (const DataType &t : argTypes) {
 		funcName += "_" + encodeLLVMNameComponent(t.toString());
 	}
@@ -169,7 +170,7 @@ llvm::Function *generateSpecializedFunction(
 	appendInternalFunctionIdentity(context, section, argTypes, funcName);
 	llvm::Function *func = llvm::Function::Create(funcType, llvm::Function::InternalLinkage, funcName, context.llvmModule);
 	if (context.options.debugExecution)
-		func->addFnAttr("dynlex.debug.name", getPatternName(section));
+		func->addFnAttr("dynlex.debug.name", patternName);
 	activeInst.llvmFunctionsByParameterAddressSpaces.emplace(std::move(parameterAddressSpaces), func);
 	if (context.recordGeneratedFunction)
 		context.recordGeneratedFunction(section, instantiationKey, func, false);

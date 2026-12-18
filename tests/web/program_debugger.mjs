@@ -10,8 +10,8 @@ const text = value => {
   return pointer;
 };
 const name = text('main'), helper = text('helper');
-const types = [{ kind: 'integer', name: 'a 64 bit integer', size: 8, bits: 64, signed: true },
-  { kind: 'array', name: 'array', size: 16, count: 2, stride: 8, element: 0 }];
+const types = [{ kind: 'integer', name: 'a 64-bit integer', size: 8, bits: 64, signed: true },
+  { kind: 'array', name: 'a pair of scores', size: 16, count: 2, stride: 8, element: 0 }];
 const metadata = line => text(JSON.stringify({ uri: 'file:///workspace/main.dl',
   range: { start: { line, character: 0 }, end: { line, character: 5 } },
   types, variables: [{ name: 'counter', type: 0, initialized: true,
@@ -29,6 +29,8 @@ let paused = debuggerSession.point(points[0], addresses);
 assert.equal(events.at(-1).type, 'program-paused');
 assert.equal(events.at(-1).frames[0].variables[0].value, '-9007199254740993');
 const reference = events.at(-1).frames[0].variables[1].reference;
+assert.equal(events.at(-1).frames[0].variables[1].type, 'a pair of scores');
+assert.equal(events.at(-1).frames[0].variables[1].value, '[…]');
 assert.deepEqual(debuggerSession.command({ command: 'variables', pause: 1, reference }).map(variable => variable.value),
   ['-9007199254740993', '42']);
 debuggerSession.command({ command: 'over', pause: 1 }); await paused;

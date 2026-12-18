@@ -1,5 +1,5 @@
 static std::string buildCallableFunctionName(PatternDefinition *definition, const std::vector<DataType> &argumentTypes) {
-	std::string name = getPatternName(definition->section) + "_callable";
+	std::string name = encodePatternSymbol(getPatternName(definition->section)) + "_callable";
 	for (const DataType &type : argumentTypes)
 		name += "_" + encodeLLVMNameComponent(type.toString());
 	return name;

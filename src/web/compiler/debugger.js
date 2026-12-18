@@ -92,8 +92,8 @@ export class ProgramDebugger {
         variable.children = target !== 0 && Object.hasOwn(type, 'element') ? 1 : 0;
         break;
       }
-      case 'array': variable.value = `${type.name} [${type.count}]`; variable.children = type.count; break;
-      case 'struct': variable.value = `${type.name} {${type.fields.map(field => field.name).join(', ')}}`;
+      case 'array': variable.value = type.count ? '[…]' : '[]'; variable.children = type.count; break;
+      case 'struct': variable.value = `{${type.fields.map(field => field.name).join(', ')}}`;
         variable.children = type.fields.length; break;
       default: throw new Error(`Invalid debugger type kind: ${type.kind}`);
     }

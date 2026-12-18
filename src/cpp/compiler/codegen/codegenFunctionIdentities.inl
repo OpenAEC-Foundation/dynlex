@@ -105,6 +105,14 @@ static std::string codegenConstraintIdentity(ParseContext &context, const TypeCo
 	return sectionIdentityDigest(identity);
 }
 
+static std::string encodePatternSymbol(std::string name) {
+	for (char &c : name) {
+		if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+			c = (c == ' ') ? '_' : (c % 10 + '0');
+	}
+	return name;
+}
+
 static std::string encodeLLVMNameComponent(std::string_view value) {
 	static constexpr char hexadecimalDigits[] = "0123456789abcdef";
 	std::string encoded;

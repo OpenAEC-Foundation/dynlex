@@ -311,25 +311,17 @@ llvm::AllocaInst *createEntryAlloca(ParseContext &context, const std::string &na
 	return alloca;
 }
 
-// Generate a unique function name for a pattern
+// Keep the authored pattern intact for the debugger. Only LLVM symbols need encoding.
 std::string getPatternName(Section *section) {
 	requireCompilerInvariant(section != nullptr, "function naming requires a section");
-	std::string name;
 	if (!section->patternDefinitions.empty()) {
-		name = std::string(section->patternDefinitions.front()->range.subString);
+		return std::string(section->patternDefinitions.front()->range.subString);
 	} else if ((section->type == SectionType::Retain || section->type == SectionType::Release) && section->parent &&
 			   !section->parent->patternDefinitions.empty()) {
-		name = sectionTypeToString(section->type) + " " +
+		return sectionTypeToString(section->type) + " " +
 			   std::string(section->parent->patternDefinitions.front()->range.subString);
-	} else {
-		crashCompilerBug("generated function section has no pattern identity");
 	}
-	for (char &c : name) {
-		if (!isalnum(c) && c != '_') {
-			c = (c == ' ') ? '_' : (c % 10 + '0');
-		}
-	}
-	return name;
+	crashCompilerBug("generated function section has no pattern identity");
 }
 
 static void

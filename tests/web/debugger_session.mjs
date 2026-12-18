@@ -33,8 +33,11 @@ export async function verifyDebuggerSession() {
   require(value(stopped, 'counter') === '<uninitialized>', 'The debugger read an uninitialized variable');
   command(stopped, 'over'); stopped = await pause();
   require(stopped.frames[0].range.start.line === 2 && value(stopped, 'counter') === '1', 'Step over lost a stored value');
+  require(stopped.frames[0].variables.find(variable => variable.name === 'counter').type === 'a 32-bit integer',
+    'The debugger must use the compiler’s user-facing type names');
   command(stopped, 'into'); stopped = await pause();
   require(stopped.frames.length === 2 && stopped.frames[0].uri.endsWith('/helper.dl'), 'Step into did not visit the imported function');
+  require(stopped.frames[0].name === 'report number', 'The stack must show the authored pattern');
   require(value(stopped, 'number') === '1' && value(stopped, 'counter', 1) === '1', 'Call frame arguments or caller locals are wrong');
   command(stopped, 'over'); stopped = await pause();
   require(value(stopped, 'increased') === '2', 'The paused value did not reflect execution');
@@ -70,6 +73,12 @@ export async function verifyDebuggerAggregates() {
   require(variable('narrow').value === '-1', 'A narrow signed integer included storage padding');
   require(variable('fixed answer').value === '42', 'A data declaration lost its runtime storage');
   const fields = session.variables(variable('record').reference);
+  require(variable('narrow').type === 'a 24-bit integer' && fields[0].type === 'a byte' && fields[1].type === 'a 64-bit integer',
+    'The debugger lost a variable or member width');
+  require(variable('record').type === 'a sample' && variable('target').type === 'a pointer to a sample',
+    'The debugger lost the authored class name or pointer type');
+  require(variable('items').type === 'a fixed array containing 2 items whose type is a 32-bit integer',
+    'The debugger did not describe the array’s element type');
   require(fields[0].value === '7' && fields[1].value === '9007199254740993', 'Class inspection lost padding or integer precision');
   require(session.variables(variable('items').reference).map(item => item.value).join(',') === '4,5', 'Array inspection used the wrong element stride');
   const target = session.variables(variable('target').reference)[0];

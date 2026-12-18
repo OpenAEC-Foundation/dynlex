@@ -42,7 +42,7 @@ struct Types {
 		entries.push_back(nullptr);
 		auto &layout = context.llvmModule->getDataLayout();
 		auto *llvmType = getLLVMType(context, type);
-		Json entry = {{"name", type.toString()}, {"size", layout.getTypeAllocSize(llvmType).getFixedValue()}};
+		Json entry = {{"name", typeToUserName(type)}, {"size", layout.getTypeAllocSize(llvmType).getFixedValue()}};
 		if (type.isPointer()) {
 			entry["kind"] = "pointer";
 			--type.pointerDepth;
