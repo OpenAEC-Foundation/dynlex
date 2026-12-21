@@ -51,7 +51,9 @@ preserve every digit. Expanded children use the same view.
 The chart keeps at most 16 sampled iterations per variable in the innermost
 active loop. Multiple pauses within one iteration update its point. Continuing
 past a breakpoint without stopping does not collect samples. The iteration
-numbers still count every body entry. Nonfinite numbers and integers outside
+numbers still count every body entry. On a `loop while` condition, the
+display shows the last completed iteration once the body has run.
+Nonfinite numbers and integers outside
 the exact JavaScript integer range are excluded from the chart.
 
 ## Execution and cost

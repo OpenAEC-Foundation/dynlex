@@ -120,6 +120,7 @@ export async function verifyDebuggerPureCall() {
 }
 
 export async function verifyDebuggerLoops() {
+  await verifyLoopCondition();
   const { session, running, pause, output } = await debugProgram('loops.dl');
   let stopped = await pause();
   const uri = stopped.frames[0].uri;
@@ -143,4 +144,29 @@ export async function verifyDebuggerLoops() {
   session.command({ command: 'continue', pause: stopped.pause });
   await running;
   require(output.join('') === '1\n3\n6\n7\n9\n12\n12\n', 'Debugging affected loop execution');
+}
+
+async function verifyLoopCondition() {
+  const { session, running, pause } = await debugProgram('condition.dl');
+  let stopped = await pause();
+  const uri = stopped.frames[0].uri;
+  session.command({command:'breakpoints', breakpoints:[2,4].map(line => ({ uri,line }))});
+  const iterations = [];
+  for (;;) {
+    session.command({ command:'continue', pause:stopped.pause });
+    stopped = await pause();
+    const frame = stopped.frames[0];
+    if (frame.range.start.line === 4) break;
+    if (!frame.loops.length) {
+      require(frame.variables.find(variable => variable.name === 'remaining').value === '3',
+        'The condition lost its completed iteration');
+      continue;
+    }
+    iterations.push(frame.loops[0].iteration);
+    const {samples} = frame.variables.find(variable => variable.name === 'remaining');
+    require(samples.join() === [2,1,0].slice(0,iterations.length).join(), 'Lost history at the while condition');
+  }
+  require(iterations.join() === '1,2,3', 'A condition breakpoint lost the completed iterations: ' + iterations);
+  session.command({command:'continue', pause:stopped.pause});
+  await running;
 }

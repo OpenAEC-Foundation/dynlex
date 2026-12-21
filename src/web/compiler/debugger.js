@@ -137,7 +137,7 @@ export class ProgramDebugger {
       const loops = metadata.loops.map(({ uri, range }, index) => {
         const address = this.view(addresses + 4 * (metadata.variables.length + index), 4).getUint32(0, true);
         return { uri, line: range.start.line + 1, iteration: Number(this.integer(address, 8)) };
-      });
+      }).filter(loop => loop.iteration > 0);
       const variables = metadata.variables.map((variable, index) => ({
           ...this.describe(variable.name, variable.type, this.view(addresses + index * 4, 4).getUint32(0, true),
             metadata.types, variable.initialized), uri: variable.uri, range: variable.range

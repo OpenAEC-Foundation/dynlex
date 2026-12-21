@@ -1,0 +1,5 @@
+import lib/std.dl
+set remaining to 3
+loop while remaining > 0:
+    decrement remaining
+print line remaining

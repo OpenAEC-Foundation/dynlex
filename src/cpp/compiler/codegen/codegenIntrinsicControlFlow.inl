@@ -63,6 +63,8 @@ generateLoopWhileIntrinsic(ParseContext &context, Expression *callExpr, const st
 		llvm::IRBuilder<> allocator(&entry, entry.begin());
 		iteration = allocator.CreateAlloca(builder.getInt64Ty(), nullptr, "debug.iteration");
 		builder.CreateStore(builder.getInt64(0), iteration);
+		// A stop on the condition can inspect the most recently completed body.
+		activeSectionFlexBodyFrame(context).debugIteration = iteration;
 	}
 	builder.CreateBr(condBlock);
 	builder.SetInsertPoint(condBlock);
@@ -93,7 +95,6 @@ generateLoopWhileIntrinsic(ParseContext &context, Expression *callExpr, const st
 		// Count actual body entries, including iterations skipped by Continue.
 		auto *previous = builder.CreateLoad(builder.getInt64Ty(), iteration);
 		builder.CreateStore(builder.CreateAdd(previous, builder.getInt64(1)), iteration);
-		bodyFrame.debugIteration = iteration;
 	}
 	bodyFrame.exitBlock = exitBlock;
 	bodyFrame.branchBackBlock = condBlock;
