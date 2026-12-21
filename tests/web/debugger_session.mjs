@@ -138,12 +138,12 @@ export async function verifyDebuggerLoops() {
       'Nested loop did not restart');
     const total = frame.variables.find(item => item.name === 'total');
     require(total.value === String(sum), 'Loop instrumentation changed a value');
-    require(total.samples.join() === sums.slice(0, index + 1).join(), 'Lost running total: ' + total.samples);
-    require(total.sampleLoops.every(([outer, inner], position) =>
-      outer.line === 3 && outer.iteration === Math.floor(position / 3) + 1 &&
-      inner.line === 4 && inner.iteration === position % 3 + 1), 'Wrong loop context on a historical point');
+    require(total.graph.points.map(p=>p.value).join() === sums.slice(0, index + 1).join(), 'Lost running total');
+    require(total.graph.points.every(({label,detail}, position) =>
+      label === `${Math.floor(position/3)+1}/${position%3+1}` &&
+      detail === `Line 3 · #${Math.floor(position/3)+1}   /   Line 4 · #${position%3+1}`), 'Wrong loop context on a historical point');
     const counter = frame.variables.find(item => item.name === 'index');
-    require(counter.samples.join() === [1,2,3].slice(0, index % 3 + 1).join(), 'Reused previous loop counter: ' + counter.samples);
+    require(counter.graph.points.map(p=>p.value).join() === [1,2,3].slice(0, index % 3 + 1).join(), 'Reused previous loop counter');
   }
   session.command({ command: 'continue', pause: stopped.pause });
   stopped = await pause();
@@ -162,8 +162,8 @@ async function verifyNestedSteps() {
     const frame = stopped.frames[0];
     if (frame.range.start.line !== 4 || frame.loops[0].iteration !== 2) continue;
     const total = frame.variables.find(item => item.name === 'total');
-    require(total.value === '6' && total.samples.join() === '1,3,6,6', 'Step over lost the earlier total: ' + total.samples);
-    require(frame.variables.find(item => item.name === 'index').samples.join() === '1', 'Step over retained a previous index');
+    require(total.value === '6' && total.graph.points.map(p=>p.value).join() === '1,3,6,6', 'Step over lost the earlier total');
+    require(frame.variables.find(item => item.name === 'index').graph.points.map(p=>p.value).join() === '1', 'Step over retained a previous index');
     break;
   }
   session.command({ command:'continue', pause:stopped.pause });
@@ -187,7 +187,7 @@ async function verifyLoopCondition() {
       continue;
     }
     iterations.push(frame.loops[0].iteration);
-    const {samples} = frame.variables.find(variable => variable.name === 'remaining');
+    const samples = frame.variables.find(variable => variable.name === 'remaining').graph.points.map(p=>p.value);
     require(samples.join() === [2,1,0].slice(0,iterations.length).join(), 'Lost history at the while condition');
   }
   require(iterations.join() === '1,2,3', 'A condition breakpoint lost the completed iterations: ' + iterations);

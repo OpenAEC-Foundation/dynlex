@@ -59,7 +59,7 @@ self.onmessage = async ({ data: { id, type, payload } }) => {
             event.files = collectProgramResults(filesystem, written, payload.outputLimit);
           }
           self.postMessage({ id, event });
-        }, flush, createDebugRenderer(view, payload.outputLimit), payload.breakpoints, payload.debugSource, payload.resumeAtEntry);
+        }, flush, createDebugRenderer(view, payload.outputLimit), payload.breakpoints, payload.debugSource, payload.resumeAtEntry, Boolean(payload.debugView));
       runtime.env.dynlex_debug_enter = (name, location) => debuggerSession.enter(name, location);
       runtime.env.dynlex_debug_leave = () => debuggerSession.leave();
       runtime.env.dynlex_debug_location = new WebAssembly.Suspending((metadata, addresses) => debuggerSession.point(metadata, addresses));

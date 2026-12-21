@@ -1,7 +1,8 @@
 // Execution state stays in the worker which owns the suspended Wasm stack.
 // Addresses are inspected only while paused; references expire on every resume.
 export class ProgramDebugger {
-  constructor(memory, readString, emit, flush, render, breakpoints = [], source, resumeAtEntry = false) {
+  constructor(memory, readString, emit, flush, render, breakpoints = [], source, resumeAtEntry = false, projectView = false) {
+    this.projectView = projectView;
     this.resumeAtEntry = resumeAtEntry;
     this.render = render;
     this.source = source;
@@ -27,7 +28,7 @@ export class ProgramDebugger {
   }
   enter(name, location) {
     this.frames.push({ name: this.readString(this.memory, name),
-      history: new Map(), point: { metadata: { ...this.readMetadata(location), variables: [], loops: [] }, addresses: 0 } });
+      history: new Map(), previous: new Map(), point: { metadata: { ...this.readMetadata(location), variables: [], loops: [] }, addresses: 0 } });
   }
   leave() {
     if (!this.frames.length) throw new Error('Debugger call stack underflow');
@@ -138,6 +139,37 @@ export class ProgramDebugger {
       variable.sampleLoops = series.samples.map(sample => sample.context);
     }
   }
+  // Only a project view needs copies of array contents. Never dereference a
+  // program pointer here. Keep one previous pause per live declaration.
+  capture(frame, variables, types, loops) {
+    const current = new Map();
+    let remaining = 1024;
+    for (const variable of variables) {
+      if (!variable.initialized) continue;
+      const type = types[variable.type];
+      const key = JSON.stringify([variable.uri, variable.range, variable.name, loops.slice(0, variable.loopDepth)]);
+      const snapshot = {value:variable.value};
+      if (type.kind === 'integer' || type.kind === 'float') {
+        const n = Number(variable.value);
+        if (type.kind === 'integer' ? Number.isSafeInteger(n) : Number.isFinite(n)) snapshot.number = n;
+      }
+      if ((type.kind === 'array' || type.kind === 'vector') && variable.children) {
+        const element = types[type.element];
+        if ((element.kind === 'integer' || element.kind === 'float') && type.count <= Math.min(256, remaining)) {
+          const {address} = this.references.get(variable.reference);
+          const elements = Array.from({length:type.count}, (_, i) =>
+            Number(this.describe('', type.element, address + i * type.stride, types).value));
+          remaining -= type.count;
+          if (elements.every(element.kind === 'integer' ? Number.isSafeInteger : Number.isFinite))
+            snapshot.elements = elements;
+        }
+      }
+      Object.assign(variable, snapshot);
+      if (frame.previous.has(key)) variable.previous = frame.previous.get(key);
+      current.set(key, snapshot);
+    }
+    frame.previous = current;
+  }
   snapshot() {
     return this.frames.toReversed().filter(frame => !this.source || frame.point.metadata.uri === this.source).map(frame => {
       if (!frame.point) throw new Error('A paused call frame has no source location');
@@ -151,6 +183,7 @@ export class ProgramDebugger {
             metadata.types, variable.initialized), uri: variable.uri, range: variable.range, loopDepth: variable.loopDepth
         })).filter(variable => !this.source || variable.uri === this.source);
       this.sample(frame, loops, variables);
+      if (this.projectView) this.capture(frame, variables, metadata.types, loops);
       return { name: frame.name, uri: metadata.uri, range: metadata.range, loops,
         variables: this.render(metadata.types, variables) };
     });

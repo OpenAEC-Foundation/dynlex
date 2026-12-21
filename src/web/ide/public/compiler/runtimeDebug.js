@@ -1,5 +1,20 @@
 import { buildRuntimeImports, createRuntimeFilesystem, inspectRuntimeWasmLayout, runProgramEntry } from './runtimeImports.js';
 
+// The view is user code. Validate its output before the UI reads geometry.
+function checkDrawing({style, points, shapes}) {
+  const ink = n => Number.isInteger(n) && n >= -1 && n <= 0xffffff;
+  const position = n => Number.isFinite(n) && n >= 0 && n <= 1;
+  if (!['line','columns','drawing'].includes(style) ||
+      !Array.isArray(points) || !Array.isArray(shapes) || points.length + shapes.length > 2048 ||
+      (style === 'drawing' && points.length) ||
+      !points.every(p => Number.isFinite(p.value) && typeof p.label === 'string' &&
+        typeof p.detail === 'string' && ink(p.ink)) ||
+      !shapes.every(s => ['box','line','dot','text'].includes(s.kind) && ink(s.ink) &&
+        typeof s.text === 'string' && position(s.x) && position(s.y) && position(s.b) &&
+        (s.kind === 'dot' ? Number.isFinite(s.a) && s.a > 0 && s.a <= 256 : position(s.a))))
+    throw new Error('Invalid debug drawing');
+}
+
 // Compile once per session. Each batch sees only its snapshot and has a fresh heap.
 export function createDebugRenderer(bytes, outputLimit) {
   const module = new WebAssembly.Module(bytes), layout = inspectRuntimeWasmLayout(bytes);
@@ -20,10 +35,12 @@ export function createDebugRenderer(bytes, outputLimit) {
     if (!Array.isArray(result) || result.length !== variables.length)
       throw new Error('Expected one display per debug value');
     return variables.map((variable, index) => {
-      const { type, value, plot } = result[index];
-      if (typeof type !== 'string' || typeof value !== 'string' || typeof plot !== 'boolean')
+      const { type, value, graph } = result[index];
+      if (typeof type !== 'string' || typeof value !== 'string')
         throw new Error('Invalid debug display');
-      return { ...variable, type, value, samples: plot ? variable.samples : [], sampleLoops: plot ? variable.sampleLoops : [] };
+      checkDrawing(graph);
+      const { elements, previous, number, samples, sampleLoops, ...display } = variable;
+      return { ...display, type, value, graph };
     });
   };
 }

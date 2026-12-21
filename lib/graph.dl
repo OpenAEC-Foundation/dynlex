@@ -1,0 +1,38 @@
+# A drawing owns its points and shapes. It can cross a worker boundary as JSON.
+import lib/json_builders.dl
+
+to get [a graph with style] {C string:style}:
+    set points to a new JSON value of kind the JSON array kind
+    set shapes to a new JSON value of kind the JSON array kind
+    return a JSON object containing [JSON text "style" is style, JSON child "points" is points, JSON child "shapes" is shapes]
+
+a line graph means: a graph with style "line"
+a column graph means: a graph with style "columns"
+a graph drawing means: a graph with style "drawing"
+
+to get [graph ink] {integer:red} {integer:green} {integer:blue}:
+    return ((red * 65536) + (green * 256)) + blue
+
+to [add] {a number:value} [to graph] {a pointer to JSON value:graph} [labeled] {a value:label} [describing] {a value:detail} [in] {integer:ink}:
+    set point to a JSON object containing [JSON number "value" is value, JSON text "label" is label, JSON text "detail" is detail, JSON number "ink" is ink]
+    add point to the JSON array (the JSON member named "points" in graph)
+
+to [add] {a number:value} [to graph] {a pointer to JSON value:graph} [labeled] {a value:label}:
+    add value to graph graph labeled label describing "" in -1
+
+# Positions are fractions of the plot, measured from its top left.
+to [add graph shape] {C string:kind} [at] {a number:x} {a number:y} [with] {a number:a} {a number:b} [text] {a value:text} [in] {integer:ink} [on] {a pointer to JSON value:graph}:
+    set shape to a JSON object containing [JSON text "kind" is kind, JSON number "x" is x, JSON number "y" is y, JSON number "a" is a, JSON number "b" is b, JSON text "text" is text, JSON number "ink" is ink]
+    add shape to the JSON array (the JSON member named "shapes" in graph)
+
+to draw graph box at {a number:x} {a number:y} sized {a number:width} {a number:height} in {integer:ink} on {a pointer to JSON value:graph}:
+    add graph shape "box" at x y with width height text "" in ink on graph
+
+to draw graph line from {a number:x} {a number:y} to {a number:endX} {a number:endY} in {integer:ink} on {a pointer to JSON value:graph}:
+    add graph shape "line" at x y with endX endY text "" in ink on graph
+
+to draw graph dot at {a number:x} {a number:y} with radius {a number:radius} in {integer:ink} on {a pointer to JSON value:graph}:
+    add graph shape "dot" at x y with radius 0 text "" in ink on graph
+
+to draw graph text {a value:label} at {a number:x} {a number:y} in {integer:ink} on {a pointer to JSON value:graph}:
+    add graph shape "text" at x y with 0 0 text label in ink on graph

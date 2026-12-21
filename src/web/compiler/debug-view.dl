@@ -1,7 +1,7 @@
 import lib/debug.dl
 
 to [show debug data for] {a pointer to a debug value:item}:
-    set item's plot to item's samples's length > 0
+    plot the history of item
 
 for each debug value item:
     show debug data for (the address of item)

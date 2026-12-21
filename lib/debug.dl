@@ -1,5 +1,5 @@
 # Presentation of read-only debug snapshots. Only imported by debugger views.
-import lib/json_builders.dl
+import lib/graph.dl
 import lib/filesystem_io.dl
 import lib/text.dl
 
@@ -14,7 +14,52 @@ class:
         value as a string
         description as a string
         samples as a pointer to a JSON value
-        plot as a boolean
+        data as a pointer to JSON value
+        variables as a pointer to JSON value
+        graph as a pointer to JSON value
+
+to [use] {a pointer to JSON value:graph} [to display] {a pointer to a debug value:item}:
+    free item's graph
+    set item's graph to graph
+
+to get [the debug number named] {a value:name} [in] {a pointer to a debug value:item} [or] {a number:absent}:
+    set index to item's variables's length
+    loop while index > 0:
+        decrement index
+        set variable to the JSON value at index index in (item's variables)
+        if (the JSON text named "name" in variable) = name:
+            if variable has JSON member named "number":
+                return the JSON number named "number" in variable
+            return absent as a floating-point number
+    return absent as a floating-point number
+
+to get [the debug iteration label for] {a pointer to JSON value:loops}:
+    set label to the string form of ""
+    loop depth from 0 to loops's length:
+        set entry to the JSON value at index depth in loops
+        set iteration to (the JSON number named "iteration" in entry) as a 64 bit integer
+        if depth > 0:
+            set label to label + "/"
+        set label to formatted "{label}{iteration}"
+    return label
+
+to [plot the history of] {a pointer to a debug value:item}:
+    set history to the JSON member named "sampleLoops" in (item's data)
+    loop index from 0 to item's samples's length:
+        set loops to the JSON value at index index in history
+        set label to the debug iteration label for loops
+        set detail to the string form of ""
+        loop depth from 0 to loops's length:
+            set entry to the JSON value at index depth in loops
+            set line to (the JSON number named "line" in entry) as an integer
+            set iteration to (the JSON number named "iteration" in entry) as a 64 bit integer
+            if depth > 0:
+                set detail to detail + "   /   "
+            if loops's length = 1:
+                set detail to formatted "{detail}Line {line} · iteration {iteration}"
+            else:
+                set detail to formatted "{detail}Line {line} · #{iteration}"
+        add (the JSON number at index index in (item's samples)) to graph (item's graph) labeled label describing detail in -1
 
 to get the debug noun for {string:word}:
     if (word starts with "a ") or (word starts with "an ") or (word starts with "the "):
@@ -46,15 +91,15 @@ to get [the debug class name for] {string:pattern}:
         set split to the index of "|" in name starting at start
         if (split < 0) or (split > finish):
             set split to finish
-        set group to the substring of name from start spanning (finish - start + 1) bytes
-        set first to the substring of name from (start + 1) spanning (split - start - 1) bytes
+        set group to the substring of name from start spanning ((finish - start) + 1) bytes
+        set first to the substring of name from (start + 1) spanning ((split - start) - 1) bytes
         set name to name with group replaced by first
     loop while name contains "{":
         set start to the index of "{" in name
         set finish to the index of "}" in name starting at start
         if finish < 0:
             return the debug noun for name
-        set slot to the substring of name from start spanning (finish - start + 1) bytes
+        set slot to the substring of name from start spanning ((finish - start) + 1) bytes
         set name to name with slot replaced by (the string form of " … ")
     loop while name contains "  ":
         set name to name with "  " replaced by " "
@@ -109,7 +154,7 @@ to get the debug description of {integer:slot} in {a pointer to a JSON value:lay
         set unit to unit + "s"
     return prefix + (the string form of count) + unit + " whose type is " + (the debug description of element in layouts)
 
-to get the debug value from {a pointer to a JSON value:variable} using {a pointer to a JSON value:layouts}:
+to get the debug value from {a pointer to a JSON value:variable} using {a pointer to a JSON value:layouts} among {a pointer to a JSON value:variables}:
     set slot to (the JSON number named "type" in variable) as an integer
     set node to the JSON value at index slot in layouts
     set kind to the JSON text named "kind" in node
@@ -133,7 +178,7 @@ to get the debug value from {a pointer to a JSON value:variable} using {a pointe
     else if node has JSON member named "count":
         set text to the string form of "[]" if (the JSON number named "count" in node) = 0, else the string form of "[…]"
     set samples to the JSON member named "samples" in variable
-    return @intrinsic("construct", a debug value, the JSON text named "name" in variable, node, kind, initialized, text, the debug description of slot in layouts, samples, false)
+    return @intrinsic("construct", a debug value, the JSON text named "name" in variable, node, kind, initialized, text, the debug description of slot in layouts, samples, variable, variables, a line graph)
 
 to get the debug snapshot:
     read the file at "/input.json" and set file to it
@@ -149,9 +194,9 @@ flex section for each debug value item:
         set {layouts} to the JSON member named "types" in snapshot
         set {output} to a new JSON value of kind the JSON array kind
         loop {slot} from 0 to variables's length:
-            @intrinsic("store", item, the debug value from (the JSON value at index slot in variables) using layouts)
+            @intrinsic("store", item, the debug value from (the JSON value at index slot in variables) using layouts among variables)
             execute the body
-            add (a JSON object containing [JSON text "type" is (item's description), JSON text "value" is (item's value), JSON flag "plot" is (item's plot)]) to the JSON array output
+            add (a JSON object containing [JSON text "type" is (item's description), JSON text "value" is (item's value), JSON child "graph" is (item's graph)]) to the JSON array output
         print line the compact JSON form of output
         free output
         free snapshot

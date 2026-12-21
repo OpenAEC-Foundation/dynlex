@@ -95,6 +95,31 @@ const narrowTypes = [{ kind: 'integer', size: 4, bits: 24, signed: true },
 assert.equal(debuggerSession.describe('signed', 0, values, narrowTypes).value, '-1');
 assert.equal(debuggerSession.describe('unsigned', 1, values, narrowTypes).value, '16777215');
 const frame = { history:new Map(), point:{metadata:{types}} };
+const input = [];
+const visual = new ProgramDebugger(memory, readCString, () => {}, () => {},
+  (_,vars) => { input.push(vars); return vars; }, [], undefined, false, true);
+visual.enter(name, points[0]);
+view.setBigInt64(values, 3n, true);
+visual.frames[0].point = { metadata:visual.readMetadata(points[0]), addresses };
+visual.snapshot();
+view.setBigInt64(values, 42n, true);
+view.setBigInt64(values + 8, 3n, true);
+visual.snapshot();
+assert.deepEqual(input[0][1].elements,[3,42]);
+assert.deepEqual(input[1][1].previous.elements,[3,42]);
+assert.deepEqual(input[1][1].elements,[42,3]);
+assert.equal(input[1][0].number,42);
+assert.equal(input[1][0].previous.number,3);
+assert.equal(input[1][1].previous.previous,undefined);
+const oversized = { name:'big', initialized:true, type:1, children:257, reference:1, value:'',loopDepth:0 };
+visual.capture(visual.frames[0], [oversized], [types[0],{...types[1],count:257}], []);
+assert(!Object.hasOwn(oversized,'elements'),'Oversized arrays must stay paged');
+assert(!Object.hasOwn(events[0].frames[0].variables[1],'elements'),'Default views copied the array');
+assert(!Object.hasOwn(events[0].frames[0].variables[0],'samples'),'The raw history leaked out of the renderer');
+visual.leave();
+const [historyGraph]=render(types,[{name:'score',type:0,initialized:true,value:'3',samples:[3],
+  sampleLoops:[[{line:3,iteration:2},{line:4,iteration:1}]]}]);
+assert.deepEqual(historyGraph.graph.points,[{label:'2/1',detail:'Line 3 · #2   /   Line 4 · #1',value:3,ink:-1}]);
 let samples;
 const sample = (iteration, value) => {
   const variable = { name:'x', uri:'main.dl', range:{start:{line:2}}, type:0, initialized:true, value, samples:[],sampleLoops:[], loopDepth:0 };

@@ -1,0 +1,24 @@
+import lib/graph.dl
+
+set chart to a line graph
+add 3 to graph chart labeled "one"
+add -4.5 to graph chart labeled "two" describing "cost" in (graph ink 72 160 255)
+set points to the JSON member named "points" in chart
+set last to the JSON value at index 1 in points
+require condition ((the JSON number named "value" in last) = -4.5) reporting "Lost value"
+require condition ((the JSON text named "detail" in last) = "cost") reporting "Lost inspection text"
+require condition ((the JSON number named "ink" in last) = 4759807.0) reporting "Lost color"
+free chart
+set columns to a column graph
+add 2 to graph columns labeled "A"
+require condition ((the JSON text named "style" in columns) = "columns") reporting "Wrong graph style"
+free columns
+set picture to a graph drawing
+set ink to graph ink 30 55 80
+draw graph box at 0.1 0.2 sized 0.3 0.4 in ink on picture
+draw graph line from 0.2 0.3 to 0.9 0.8 in ink on picture
+draw graph dot at 0.9 0.8 with radius 4.0 in ink on picture
+draw graph text "end" at 0.8 0.9 in ink on picture
+require condition (((the JSON member named "shapes" in picture)'s length) = 4) reporting "Lost drawing"
+free picture
+print line "Graphs passed"
