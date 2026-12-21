@@ -1,5 +1,6 @@
 import { buildRuntimeImports, createRuntimeFilesystem, inspectRuntimeWasmLayout, runProgramEntry } from './runtimeImports.js';
 import { ProgramDebugger } from './debugger.js';
+import { createDebugRenderer } from './runtimeDebug.js';
 import { readCString } from './runtimeFilesystem.js';
 import { collectProgramResults } from './program-results.js';
 
@@ -44,6 +45,12 @@ self.onmessage = async ({ data: { id, type, payload } }) => {
     if (payload.debugged) {
       if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
         throw new Error('Browser debugging requires WebAssembly JavaScript Promise Integration');
+      let view = payload.debugView;
+      if (!view) {
+        const response = await fetch(new URL('./debug-view.wasm', import.meta.url));
+        if (!response.ok) throw new Error(`Debug view: HTTP ${response.status}`);
+        view = new Uint8Array(await response.arrayBuffer());
+      }
       debuggerSession = new ProgramDebugger(runtime.env.__linear_memory, readCString,
         event => {
           // A paused program may not yet have created every requested file.
@@ -52,7 +59,7 @@ self.onmessage = async ({ data: { id, type, payload } }) => {
             event.files = collectProgramResults(filesystem, written, payload.outputLimit);
           }
           self.postMessage({ id, event });
-        }, flush, payload.breakpoints, payload.debugSource);
+        }, flush, createDebugRenderer(view, payload.outputLimit), payload.breakpoints, payload.debugSource, payload.resumeAtEntry);
       runtime.env.dynlex_debug_enter = (name, location) => debuggerSession.enter(name, location);
       runtime.env.dynlex_debug_leave = () => debuggerSession.leave();
       runtime.env.dynlex_debug_location = new WebAssembly.Suspending((metadata, addresses) => debuggerSession.point(metadata, addresses));

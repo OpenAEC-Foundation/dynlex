@@ -1,18 +1,35 @@
 import { ProgramDebugger } from '../../src/web/compiler/debugger.js';
+import createCompiler from '../../src/web/ide/public/compiler/dynlex_web.js';
+import { createDebugRenderer } from '../../src/web/ide/public/compiler/runtimeDebug.js';
 import { buildRuntimeImports, createRuntimeFilesystem, inspectRuntimeWasmLayout } from '../../src/web/ide/public/compiler/runtimeImports.js';
 import { readCString } from '../../src/web/ide/public/compiler/runtimeFilesystem.js';
 
 const require = (condition, message) => { if (!condition) throw new Error(message); };
 
-async function debugProgram(file) {
-  const wasm = new Uint8Array(await (await fetch(file)).arrayBuffer());
+const compiler = await createCompiler();
+compiler.ccall('dynlex_web_init');
+const render = createDebugRenderer(new Uint8Array(await (await fetch('/src/web/compiler/debug-view.wasm')).arrayBuffer()), 1048576);
+
+async function debugProgram(entry, ...imports) {
+  const sources = {};
+  for (const file of [entry, ...imports]) {
+    const response = await fetch(new URL('./fixtures/debugger/' + file, import.meta.url));
+    require(response.ok, 'Missing fixture ' + file);
+    sources[file] = await response.text();
+  }
+  const checked = (name, ...args) => require(compiler.ccall('dynlex_web_' + name, 'number', args.map(() => 'string'), args) === 0,
+    compiler.ccall('dynlex_web_get_diagnostics_json', 'string'));
+  checked('set_import_sources', JSON.stringify(sources));
+  checked('set_entry_file', entry);
+  checked('compile_and_emit_wasm_debugged');
+  const wasm = Uint8Array.from(atob(compiler.ccall('dynlex_web_get_output_wasm_base64', 'string')), ch => ch.charCodeAt(0));
   const output = [], pauses = [], waiting = [];
   const runtime = buildRuntimeImports(output, createRuntimeFilesystem(), inspectRuntimeWasmLayout(wasm));
   const session = new ProgramDebugger(runtime.env.__linear_memory, readCString, event => {
     if (event.type === 'program-paused') {
       if (waiting.length) waiting.shift()(event); else pauses.push(event);
     }
-  }, () => {});
+  }, () => {}, render);
   runtime.env.dynlex_debug_enter = (name, location) => session.enter(name, location);
   runtime.env.dynlex_debug_leave = () => session.leave();
   runtime.env.dynlex_debug_location = new WebAssembly.Suspending((metadata, addresses) => session.point(metadata, addresses));
@@ -25,7 +42,7 @@ async function debugProgram(file) {
 }
 
 export async function verifyDebuggerSession() {
-  const { session, running, pause, output } = await debugProgram('/build/debugger-test.wasm');
+  const { session, running, pause, output } = await debugProgram('main.dl', 'helper.dl');
   const value = (stopped, name, frame = 0) => stopped.frames[frame].variables.find(variable => variable.name === name)?.value;
   const command = (stopped, name) => session.command({ command: name, pause: stopped.pause });
   let stopped = await pause();
@@ -34,7 +51,7 @@ export async function verifyDebuggerSession() {
   command(stopped, 'over'); stopped = await pause();
   require(stopped.frames[0].range.start.line === 2 && value(stopped, 'counter') === '1', 'Step over lost a stored value');
   require(stopped.frames[0].variables.find(variable => variable.name === 'counter').type === 'a 32-bit integer',
-    'The debugger must use the compiler’s user-facing type names');
+    'The DynLex view lost the declared integer width');
   command(stopped, 'into'); stopped = await pause();
   require(stopped.frames.length === 2 && stopped.frames[0].uri.endsWith('/helper.dl'), 'Step into did not visit the imported function');
   require(stopped.frames[0].name === 'report number', 'The stack must show the authored pattern');
@@ -63,9 +80,9 @@ export async function verifyDebuggerSession() {
 }
 
 export async function verifyDebuggerAggregates() {
-  const { session, running, pause } = await debugProgram('/build/debugger-aggregates.wasm');
+  const { session, running, pause } = await debugProgram('aggregates.dl');
   let stopped = await pause();
-  session.command({ command: 'breakpoints', breakpoints: [{ uri: stopped.frames[0].uri, line: 17 }] });
+  session.command({ command: 'breakpoints', breakpoints: [{ uri: stopped.frames[0].uri, line: 18 }] });
   session.command({ command: 'continue', pause: stopped.pause });
   stopped = await pause();
   const variables = stopped.frames[0].variables;
@@ -82,13 +99,16 @@ export async function verifyDebuggerAggregates() {
   require(fields[0].value === '7' && fields[1].value === '9007199254740993', 'Class inspection lost padding or integer precision');
   require(session.variables(variable('items').reference).map(item => item.value).join(',') === '4,5', 'Array inspection used the wrong element stride');
   const target = session.variables(variable('target').reference)[0];
+  const rows = session.variables(variable('grid').reference);
+  require(rows.length === 2 && rows[0].children === 3 && session.variables(rows[1].reference).map(cell => cell.value).join() === '4,5,6',
+    'Rectangular matrix inspection lost the row stride');
   require(session.variables(target.reference)[1].value === '9007199254740993', 'Pointer inspection did not reach its target');
   session.command({ command: 'continue', pause: stopped.pause }); await running;
   return true;
 }
 
 export async function verifyDebuggerPureCall() {
-  const { session, running, pause } = await debugProgram('/build/debugger-pure-call.wasm');
+  const { session, running, pause } = await debugProgram('pure_call.dl');
   let stopped = await pause();
   session.command({ command: 'into', pause: stopped.pause }); stopped = await pause();
   require(stopped.frames.length === 2 && stopped.frames[0].variables.find(variable => variable.name === 'number')?.value === '7',
@@ -97,4 +117,30 @@ export async function verifyDebuggerPureCall() {
   require(stopped.frames[0].variables.find(variable => variable.name === 'answer')?.value === '8', 'A pure debug call changed its result');
   session.command({ command: 'continue', pause: stopped.pause }); await running;
   return true;
+}
+
+export async function verifyDebuggerLoops() {
+  const { session, running, pause, output } = await debugProgram('loops.dl');
+  let stopped = await pause();
+  const uri = stopped.frames[0].uri;
+  session.command({ command: 'breakpoints', breakpoints: [5, 6].map(line => ({ uri, line })) });
+  for (const [index, sum] of [1, 3, 6, 7, 9, 12].entries()) {
+    session.command({ command: 'continue', pause: stopped.pause });
+    stopped = await pause();
+    const frame = stopped.frames[0];
+    require(frame.loops.length === 2, 'Expected both enclosing loops');
+    require(frame.loops[0].iteration === Math.floor(index / 3) + 1 && frame.loops[0].line === 3,
+      'Counted loop lost its source line or iteration');
+    require(frame.loops[1].iteration === index % 3 + 1 && frame.loops[1].line === 4,
+      'Nested loop did not restart');
+    const total = frame.variables.find(item => item.name === 'total');
+    require(total.value === String(sum), 'Loop instrumentation changed a value');
+    require(total.samples.length === index % 3 + 1 && total.samples.at(-1) === sum, 'Wrong loop history');
+  }
+  session.command({ command: 'continue', pause: stopped.pause });
+  stopped = await pause();
+  require(stopped.frames[0].loops.length === 0, 'Iteration data escaped the loop');
+  session.command({ command: 'continue', pause: stopped.pause });
+  await running;
+  require(output.join('') === '1\n3\n6\n7\n9\n12\n12\n', 'Debugging affected loop execution');
 }

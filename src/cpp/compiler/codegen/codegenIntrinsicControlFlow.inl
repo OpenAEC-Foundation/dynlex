@@ -57,6 +57,13 @@ generateLoopWhileIntrinsic(ParseContext &context, Expression *callExpr, const st
 	llvm::BasicBlock *bodyBlock = llvm::BasicBlock::Create(*context.llvmContext, "while_body", func);
 	llvm::BasicBlock *exitBlock = llvm::BasicBlock::Create(*context.llvmContext, "while_exit", func);
 
+	llvm::AllocaInst *iteration = nullptr;
+	if (context.options.debugExecution) {
+		auto &entry = func->getEntryBlock();
+		llvm::IRBuilder<> allocator(&entry, entry.begin());
+		iteration = allocator.CreateAlloca(builder.getInt64Ty(), nullptr, "debug.iteration");
+		builder.CreateStore(builder.getInt64(0), iteration);
+	}
 	builder.CreateBr(condBlock);
 	builder.SetInsertPoint(condBlock);
 	emitDebugLocation(context, activeSectionFlexBodyFrame(context).openingExpression->range);
@@ -82,6 +89,12 @@ generateLoopWhileIntrinsic(ParseContext &context, Expression *callExpr, const st
 	}
 
 	builder.SetInsertPoint(bodyBlock);
+	if (iteration) {
+		// Count actual body entries, including iterations skipped by Continue.
+		auto *previous = builder.CreateLoad(builder.getInt64Ty(), iteration);
+		builder.CreateStore(builder.CreateAdd(previous, builder.getInt64(1)), iteration);
+		bodyFrame.debugIteration = iteration;
+	}
 	bodyFrame.exitBlock = exitBlock;
 	bodyFrame.branchBackBlock = condBlock;
 

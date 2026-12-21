@@ -1,0 +1,157 @@
+# Presentation of read-only debug snapshots. Only imported by debugger views.
+import lib/json_builders.dl
+import lib/filesystem_io.dl
+import lib/text.dl
+
+class:
+    patterns:
+        [a|] debug value
+    members:
+        name as a string
+        layout as a pointer to a JSON value
+        kind as a string
+        initialized as a boolean
+        value as a string
+        description as a string
+        samples as a pointer to a JSON value
+        plot as a boolean
+
+to get the debug noun for {string:word}:
+    if (word starts with "a ") or (word starts with "an ") or (word starts with "the "):
+        return word
+    if (word starts with "one ") or (word starts with "some ") or (word starts with "any "):
+        return word
+    set initial to the substring of word from 0 spanning 1 bytes
+    set first to the index of " " in word
+    if first < 0:
+        set first to the length of word
+    set vowels to the string form of "aeiouAEIOU8"
+    if "ABCDEFGHIJKLMNOPQRSTUVWXYZ" contains initial:
+        set vowels to the string form of "AEFHILMNORSX"
+        loop position from 1 to first:
+            if "abcdefghijklmnopqrstuvwxyz" contains (the substring of word from position spanning 1 bytes):
+                set vowels to the string form of "AEIOU"
+    if vowels contains initial:
+        return "an " + word
+    return "a " + word
+
+# Preserve authored class names, choosing the first spelling in optional groups.
+to get [the debug class name for] {string:pattern}:
+    set name to pattern
+    loop while name contains "[":
+        set start to the index of "[" in name
+        set finish to the index of "]" in name starting at start
+        if finish < 0:
+            return the debug noun for name
+        set split to the index of "|" in name starting at start
+        if (split < 0) or (split > finish):
+            set split to finish
+        set group to the substring of name from start spanning (finish - start + 1) bytes
+        set first to the substring of name from (start + 1) spanning (split - start - 1) bytes
+        set name to name with group replaced by first
+    loop while name contains "{":
+        set start to the index of "{" in name
+        set finish to the index of "}" in name starting at start
+        if finish < 0:
+            return the debug noun for name
+        set slot to the substring of name from start spanning (finish - start + 1) bytes
+        set name to name with slot replaced by (the string form of " … ")
+    loop while name contains "  ":
+        set name to name with "  " replaced by " "
+    return the debug noun for (name trimmed)
+
+to get the debug description of {integer:slot} in {a pointer to a JSON value:layouts}:
+    set node to the JSON value at index slot in layouts
+    set kind to the JSON text named "kind" in node
+    if kind = "boolean":
+        return the string form of "a boolean"
+    if kind = "struct":
+        return the debug class name for (the JSON text named "pattern" in node)
+    if (kind = "integer") or (kind = "float"):
+        set bits to (the JSON number named "bits" in node) as an integer
+        set category to the string form of "floating-point number"
+        if kind = "integer":
+            if the JSON boolean named "signed" in node:
+                if bits = 8:
+                    return the string form of "a byte"
+                set category to the string form of "integer"
+            else:
+                set category to the string form of "unsigned integer"
+        return the debug noun for ((the string form of bits) + "-bit " + category)
+    if kind = "function":
+        set parameters to the JSON member named "parameters" in node
+        set label to the string form of "a callback receiving ("
+        loop position from 0 to parameters's length:
+            if position > 0:
+                set label to label + ", "
+            set argument to (the JSON number at index position in parameters) as an integer
+            set label to label + (the debug description of argument in layouts)
+        set label to label + ") returning "
+        if node lacks JSON member named "result":
+            return label + "nothing"
+        return label + (the debug description of ((the JSON number named "result" in node) as an integer) in layouts)
+    if node lacks JSON member named "element":
+        return the string form of "a pointer"
+    set element to (the JSON number named "element" in node) as an integer
+    if kind = "pointer":
+        return "a pointer to " + (the debug description of element in layouts)
+    set count to (the JSON number named "count" in node) as an integer
+    if kind = "matrix":
+        set columns to (the JSON number named "columns" in node) as an integer
+        set scalar to (the JSON number named "scalar" in node) as an integer
+        return "a " + (the string form of count) + "-by-" + (the string form of columns) + " matrix whose element type is " + (the debug description of scalar in layouts)
+    set prefix to the string form of "a fixed array containing "
+    set unit to the string form of " item"
+    if kind = "vector":
+        set prefix to the string form of "a vector containing "
+        set unit to the string form of " value"
+    if count != 1:
+        set unit to unit + "s"
+    return prefix + (the string form of count) + unit + " whose type is " + (the debug description of element in layouts)
+
+to get the debug value from {a pointer to a JSON value:variable} using {a pointer to a JSON value:layouts}:
+    set slot to (the JSON number named "type" in variable) as an integer
+    set node to the JSON value at index slot in layouts
+    set kind to the JSON text named "kind" in node
+    set initialized to the JSON boolean named "initialized" in variable
+    set text to the JSON text named "value" in variable
+    if initialized = false:
+        set text to the string form of "<uninitialized>"
+    else if kind = "boolean":
+        set text to the string form of "true" if text = "1", else the string form of "false"
+    else if kind = "pointer":
+        if text = "0x0":
+            set text to the string form of "null"
+    else if kind = "struct":
+        set fields to the JSON member named "fields" in node
+        set text to the string form of "{"
+        loop position from 0 to fields's length:
+            if position > 0:
+                set text to text + ", "
+            set text to text + (the JSON text named "name" in (the JSON value at index position in fields))
+        set text to text + "}"
+    else if node has JSON member named "count":
+        set text to the string form of "[]" if (the JSON number named "count" in node) = 0, else the string form of "[…]"
+    set samples to the JSON member named "samples" in variable
+    return @intrinsic("construct", a debug value, the JSON text named "name" in variable, node, kind, initialized, text, the debug description of slot in layouts, samples, false)
+
+to get the debug snapshot:
+    read the file at "/input.json" and set file to it
+    require (file succeeded) reporting "Missing debugger snapshot"
+    parse (file's contents) as JSON and set parsed to it
+    require (parsed succeeded) reporting "Invalid debugger snapshot"
+    return parsed's value
+
+flex section for each debug value item:
+    replacement:
+        set {snapshot} to the debug snapshot
+        set {variables} to the JSON member named "variables" in snapshot
+        set {layouts} to the JSON member named "types" in snapshot
+        set {output} to a new JSON value of kind the JSON array kind
+        loop {slot} from 0 to variables's length:
+            @intrinsic("store", item, the debug value from (the JSON value at index slot in variables) using layouts)
+            execute the body
+            add (a JSON object containing [JSON text "type" is (item's description), JSON text "value" is (item's value), JSON flag "plot" is (item's plot)]) to the JSON array output
+        print line the compact JSON form of output
+        free output
+        free snapshot

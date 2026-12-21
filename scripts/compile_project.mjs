@@ -7,8 +7,11 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createWgslTranslator } from '../web/wgsl-translator.js';
 
 const [requestFile, outputArgument, compilerArgument = fileURLToPath(new URL('../src/web/ide/public/compiler/', import.meta.url))] = process.argv.slice(2);
-if (!requestFile || !outputArgument) throw new Error('Usage: compile_project.mjs <project.json> <output> [compiler directory]');
-const request = JSON.parse(await readFile(requestFile, 'utf8'));
+if (!requestFile || !outputArgument) throw new Error('Usage: compile_project.mjs <project.json|entry.dl> <output> [compiler directory]');
+const input = await readFile(requestFile, 'utf8');
+const request = path.extname(requestFile) === '.dl'
+  ? { entry: path.basename(requestFile), sources: { [path.basename(requestFile)]: input } }
+  : JSON.parse(input);
 const directory = path.resolve(compilerArgument);
 const factory = (await import(pathToFileURL(path.join(directory, 'dynlex_web.js')).href)).default;
 const compiler = await factory({ locateFile: name => path.join(directory, name) });

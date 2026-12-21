@@ -46,4 +46,6 @@ if [ -f "$BUILD_DIR/dynlex_web.data" ]; then
     cp "$BUILD_DIR/dynlex_web.data" "$WEB_COMPILER_DIR/"
 fi
 
+env -u DYNLEX_PROJECT_COMPILER node "$SCRIPT_DIR/compile_project.mjs" \
+    "$PROJECT_DIR/src/web/compiler/debug-view.dl" "$PROJECT_DIR/src/web/compiler/debug-view.wasm"
 echo "Web compiler artifacts copied to: $WEB_COMPILER_DIR"

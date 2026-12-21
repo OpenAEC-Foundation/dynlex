@@ -77,6 +77,19 @@ async function handle(type, payload) {
     const result = { status, milliseconds: performance.now() - start, ...feedback(module) };
     if (status === 3 || status === 4) throw new Error(JSON.stringify(result));
     if (status === 0) result.wasm = decode(module.ccall('dynlex_web_get_output_wasm_base64', 'string'));
+    const view = 'debug-view.dl';
+    if (status === 0 && payload.debugged && !payload.resumeAtEntry && payload.entry !== view && Object.hasOwn(workspace, view)) {
+      checked(module, 'dynlex_web_set_entry_file', ['string'], [view]);
+      try {
+        const status = module.ccall('dynlex_web_compile_and_emit_wasm_debug_view', 'number');
+        if (status === 3 || status === 4) throw new Error(JSON.stringify(feedback(module)));
+        if (status !== 0) return { status, milliseconds: performance.now() - start, ...feedback(module) };
+        result.debugView = decode(module.ccall('dynlex_web_get_output_wasm_base64', 'string'));
+      } finally {
+        checked(module, 'dynlex_web_set_entry_file', ['string'], [payload.entry]);
+      }
+      result.milliseconds = performance.now() - start;
+    }
     return result;
   }
   if (payload.target !== 'shader') throw new Error(`Unknown compiler target: ${payload.target}`);
@@ -104,7 +117,9 @@ self.onmessage = ({ data: { id, type, payload } }) => {
   queue = queue.then(async () => {
     try {
       const result = await handle(type, payload);
-      self.postMessage({ id, result }, result?.wasm ? [result.wasm.buffer] : []);
+      const transfer = result?.wasm ? [result.wasm.buffer] : [];
+      if (result?.debugView) transfer.push(result.debugView.buffer);
+      self.postMessage({ id, result }, transfer);
     } catch (error) {
       console.error('DynLex compiler:', error);
       self.postMessage({ id, fatal: true, error: 'An error occurred. Check the log.' });

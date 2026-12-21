@@ -1,7 +1,9 @@
 // Execution state stays in the worker which owns the suspended Wasm stack.
 // Addresses are inspected only while paused; references expire on every resume.
 export class ProgramDebugger {
-  constructor(memory, readString, emit, flush, breakpoints = [], source) {
+  constructor(memory, readString, emit, flush, render, breakpoints = [], source, resumeAtEntry = false) {
+    this.resumeAtEntry = resumeAtEntry;
+    this.render = render;
     this.source = source;
     this.memory = memory; this.emit = emit; this.flush = flush;
     this.readString = readString;
@@ -25,7 +27,7 @@ export class ProgramDebugger {
   }
   enter(name, location) {
     this.frames.push({ name: this.readString(this.memory, name),
-      point: { metadata: { ...this.readMetadata(location), variables: [] }, addresses: 0 } });
+      history: new Map(), point: { metadata: { ...this.readMetadata(location), variables: [], loops: [] }, addresses: 0 } });
   }
   leave() {
     if (!this.frames.length) throw new Error('Debugger call stack underflow');
@@ -54,7 +56,7 @@ export class ProgramDebugger {
     return new Promise(resolve => {
       this.resume = resolve;
       this.emit({ type: 'program-paused', pause: this.pause,
-        reason: breakpoint ? 'breakpoint' : 'step', frames: this.snapshot() });
+        reason: breakpoint ? 'breakpoint' : 'step', frames: this.resumeAtEntry && this.pause === 1 ? [] : this.snapshot() });
     });
   }
   view(address, size) {
@@ -70,7 +72,7 @@ export class ProgramDebugger {
   }
   describe(name, typeIndex, address, types, initialized = true) {
     const type = types[typeIndex];
-    const variable = { name, type: type.name, value: '<uninitialized>', reference: 0, children: 0 };
+    const variable = { name, type: typeIndex, initialized, value: '', samples: [], reference: 0, children: 0 };
     if (!initialized) return variable;
     switch (type.kind) {
       case 'integer': {
@@ -78,7 +80,7 @@ export class ProgramDebugger {
         variable.value = (type.signed ? BigInt.asIntN(type.bits, raw) : BigInt.asUintN(type.bits, raw)).toString();
         break;
       }
-      case 'boolean': variable.value = this.integer(address, type.size) === 0n ? 'false' : 'true'; break;
+      case 'boolean': variable.value = this.integer(address, type.size).toString(); break;
       case 'float': {
         const view = this.view(address, type.size);
         if (type.size !== 4 && type.size !== 8) throw new Error('Invalid debugger floating-point layout');
@@ -88,13 +90,12 @@ export class ProgramDebugger {
       case 'function': variable.value = '0x' + this.integer(address, type.size).toString(16); break;
       case 'pointer': {
         const target = Number(this.integer(address, type.size));
-        variable.value = target === 0 ? 'null' : '0x' + target.toString(16);
+        variable.value = '0x' + target.toString(16);
         variable.children = target !== 0 && Object.hasOwn(type, 'element') ? 1 : 0;
         break;
       }
-      case 'array': variable.value = type.count ? '[…]' : '[]'; variable.children = type.count; break;
-      case 'struct': variable.value = `{${type.fields.map(field => field.name).join(', ')}}`;
-        variable.children = type.fields.length; break;
+      case 'vector': case 'matrix': case 'array': variable.children = type.count; break;
+      case 'struct': variable.children = type.fields.length; break;
       default: throw new Error(`Invalid debugger type kind: ${type.kind}`);
     }
     if (variable.children) {
@@ -103,15 +104,47 @@ export class ProgramDebugger {
     }
     return variable;
   }
+  sample(frame, loops, variables) {
+    if (!loops.length) {
+      frame.history.clear();
+      return;
+    }
+    const { uri, line, iteration } = loops.at(-1);
+    const scope = JSON.stringify([loops.slice(0, -1), uri, line]);
+    if (scope !== frame.scope || iteration < frame.iteration) frame.history.clear();
+    frame.scope = scope;
+    frame.iteration = iteration;
+    for (const variable of variables) {
+      if (!variable.initialized) continue;
+      const kind = frame.point.metadata.types[variable.type].kind;
+      if (kind !== 'integer' && kind !== 'float') continue;
+      const value = Number(variable.value);
+      if (!Number.isFinite(value) || (kind === 'integer' && !Number.isSafeInteger(value))) continue;
+      const key = JSON.stringify([variable.uri, variable.range.start, variable.name]);
+      const series = frame.history.get(key) ?? { samples: [] };
+      if (series.iteration === iteration) series.samples.pop();
+      series.samples.push(value);
+      if (series.samples.length > 16) series.samples.shift();
+      series.iteration = iteration;
+      frame.history.set(key, series);
+      variable.samples = series.samples.slice();
+    }
+  }
   snapshot() {
     return this.frames.toReversed().filter(frame => !this.source || frame.point.metadata.uri === this.source).map(frame => {
       if (!frame.point) throw new Error('A paused call frame has no source location');
       const { metadata, addresses } = frame.point;
-      return { name: frame.name, uri: metadata.uri, range: metadata.range,
-        variables: metadata.variables.map((variable, index) => ({
+      const loops = metadata.loops.map(({ uri, range }, index) => {
+        const address = this.view(addresses + 4 * (metadata.variables.length + index), 4).getUint32(0, true);
+        return { uri, line: range.start.line + 1, iteration: Number(this.integer(address, 8)) };
+      });
+      const variables = metadata.variables.map((variable, index) => ({
           ...this.describe(variable.name, variable.type, this.view(addresses + index * 4, 4).getUint32(0, true),
             metadata.types, variable.initialized), uri: variable.uri, range: variable.range
-        })).filter(variable => !this.source || variable.uri === this.source) };
+        })).filter(variable => !this.source || variable.uri === this.source);
+      this.sample(frame, loops, variables);
+      return { name: frame.name, uri: metadata.uri, range: metadata.range, loops,
+        variables: this.render(metadata.types, variables) };
     });
   }
   variables(reference, start = 0, count = 100) {
@@ -121,7 +154,7 @@ export class ProgramDebugger {
     const { type, address, types } = this.references.get(reference);
     if (type.kind === 'pointer') {
       const target = Number(this.integer(address, type.size));
-      return start === 0 ? [this.describe('*', type.element, target, types)] : [];
+      return start === 0 ? this.render(types, [this.describe('*', type.element, target, types)]) : [];
     }
     const length = type.kind === 'struct' ? type.fields.length : type.count;
     const result = [];
@@ -131,7 +164,7 @@ export class ProgramDebugger {
       };
       result.push(this.describe(field.name, field.type, address + field.offset, types));
     }
-    return result;
+    return this.render(types, result);
   }
   command(payload) {
     if (payload.command === 'breakpoints') { this.setBreakpoints(payload.breakpoints); return null; }

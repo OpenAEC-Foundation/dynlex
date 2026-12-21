@@ -120,6 +120,7 @@ struct ParseContext {
 		llvm::BasicBlock *exitBlock = nullptr;
 		llvm::BasicBlock *branchBackBlock = nullptr;
 		llvm::BasicBlock *continuationBlock = nullptr;
+		llvm::AllocaInst *debugIteration = nullptr;
 		bool bodyEmitted = false;
 	};
 

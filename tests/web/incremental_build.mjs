@@ -59,6 +59,17 @@ const first = check(project);
 assert.equal(execute(first), 21);
 assert.equal(first.stats.outputReused, false);
 assert.ok(first.stats.objectsBuilt > 1);
+const debug = build(ide, project, 'main.dl', 'wasm_debugged');
+assert.equal(debug.result.status, 0);
+assert.equal(debug.stats.outputReused, false, 'Debug reused Run without any pause points');
+assert.notEqual(debug.result.wasm, first.result.wasm);
+const custom = { ...project, 'debug-view.dl': '@intrinsic("return", 3)\n' };
+const view = sources => build(ide, sources, 'debug-view.dl', 'wasm_debug_view');
+assert.equal(view(custom).result.status, 0);
+assert.ok(view({ ...custom, 'main.dl': main + '\n' }).stats.outputReused, 'Unrelated program edit rebuilt the view');
+assert.equal(view({ ...custom, 'debug-view.dl': '@intrinsic("return", 4)\n' }).stats.outputReused, false);
+assert.ok(build(ide, project, 'main.dl', 'wasm_debugged').stats.outputReused, 'Custom view evicted Debug');
+assert.ok(check(project).stats.outputReused, 'Debug evicted the Run build');
 function patch(changes) {
   return ide.ccall("dynlex_web_update_import_sources", "number", ["string"], [JSON.stringify(changes)]);
 }

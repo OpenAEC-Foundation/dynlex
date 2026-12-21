@@ -1,0 +1,7 @@
+import lib/std.dl
+set total to 0
+loop 2 times:
+    loop index from 1 through 3:
+        add index to total
+        print line total
+print line total

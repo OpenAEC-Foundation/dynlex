@@ -1225,10 +1225,18 @@ fully folded body cannot inherit the caller's debug scope.
 Browser execution debugging records the authored pattern in each frame before
 encoding its LLVM symbol. At each stop, the compiler describes the visible
 declarations with source ranges, initialization state, storage addresses and
-indices into a table of concrete types. The table carries the same user-facing
-type descriptions as diagnostics alongside the layout required to read memory.
-The debugger reads values from that layout and passes the description through
-to the inspector and paused hovers, including for lazily expanded children.
+indices into a table of concrete types. The table records the physical layout,
+including offsets, strides, numeric widths, signedness and authored class
+patterns. Only a debug build allocates loop counters. Each counter starts at
+zero before the first condition and increments on every body entry. The
+addresses follow the variable addresses in outermost-to-innermost order.
+The execution worker reads these addresses only while paused.
+
+The browser runs [a separate DynLex view](debug-views.md) over copies of the
+values. It supplies the descriptions for the inspector, hovers and lazily
+expanded children. The incremental compiler keeps separate builds for Run,
+trace, Debug and the optional view. Each uses its own recorded file reads to
+decide whether the output can be reused.
 
 Every generated function has one return cleanup exit. Its initialized owning slots are
 released in reverse registration order after the whole body has been generated, including

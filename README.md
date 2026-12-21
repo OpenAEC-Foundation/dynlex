@@ -172,6 +172,9 @@ The reusable UI framework is maintained in [dynlex-ui](https://github.com/OpenAE
 DynLex Studio and the embeddable code editor are maintained in [dynlex-ide](https://github.com/OpenAEC-Foundation/dynlex-ide).
 This repository provides their compiler service and runtime distribution.
 
+[Browser debug views](docs/debug-views.md) let a project describe paused
+values in DynLex and choose which numbers to plot while stepping through loops.
+
 The POSIX browser test launcher serves its fixture directory on loopback. Build
 the server once and start it directly with
 
@@ -182,6 +185,14 @@ the server once and start it directly with
 
 Set `DYNLEX_TEST_SERVER_EXECUTABLE` to that executable to reuse it across
 browser tests.
+
+Replay the debugger fixtures in headless Chrome from the project root.
+
+```bash
+DYNLEX_TEST_SERVER_EXECUTABLE="$PWD/build/fixture-server" \
+DYNLEX_BROWSER_TEST_ENTRY="$PWD/tests/web/debugger_browser.mjs" \
+DYNLEX_TEST_WEB_ROOT="$PWD" DYNLEX_TEST_GRAPHICS=webgl ./scripts/test_web_browser.sh
+```
 
 On a push to `master`, compiler CI packages the tested browser SDK. Once CI
 passes, the pipeline calls the website repository's deployment workflow with

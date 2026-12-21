@@ -42,7 +42,7 @@ struct Types {
 		entries.push_back(nullptr);
 		auto &layout = context.llvmModule->getDataLayout();
 		auto *llvmType = getLLVMType(context, type);
-		Json entry = {{"name", typeToUserName(type)}, {"size", layout.getTypeAllocSize(llvmType).getFixedValue()}};
+		Json entry = {{"size", layout.getTypeAllocSize(llvmType).getFixedValue()}};
 		if (type.isPointer()) {
 			entry["kind"] = "pointer";
 			--type.pointerDepth;
@@ -50,6 +50,7 @@ struct Types {
 				entry["element"] = add(type);
 		} else if (type.kind == DataType::Kind::Class) {
 			entry["kind"] = "struct";
+			entry["pattern"] = type.classDefinition->displayPatternNames.front();
 			entry["fields"] = Json::array();
 			const auto &instantiation = type.classDefinition->instantiations.at(type.classInstIndex);
 			const auto *structure = layout.getStructLayout(instantiation.llvmStructType);
@@ -60,20 +61,25 @@ struct Types {
 					 {"type", add(instantiation.fieldTypes[field])}}
 				);
 		} else if (type.hasAggregateElementType()) {
-			entry["kind"] = "array";
+			entry["kind"] = type.kind == DataType::Kind::Matrix	  ? "matrix"
+							: type.kind == DataType::Kind::Vector ? "vector"
+																  : "array";
 			DataType element = type.aggregateElementType();
 			if (type.kind == DataType::Kind::Matrix) {
+				entry["columns"] = type.matrixColumns();
+				entry["scalar"] = add(element);
 				element = DataType(DataType::Kind::Vector);
-				element.arraySize = type.matrixRows();
+				element.arraySize = type.matrixColumns();
 				element.arrayElementType = type.arrayElementType;
 			}
-			entry["count"] = type.kind == DataType::Kind::Matrix ? type.matrixColumns() : type.arraySize;
+			entry["count"] = type.kind == DataType::Kind::Matrix ? type.matrixRows() : type.arraySize;
 			entry["stride"] = layout.getTypeAllocSize(getLLVMType(context, element)).getFixedValue();
 			entry["element"] = add(element);
 		} else if (type.kind == DataType::Kind::Bool) {
 			entry["kind"] = "boolean";
 		} else if (type.kind == DataType::Kind::Float) {
 			entry["kind"] = "float";
+			entry["bits"] = type.numericSize * 8;
 		} else if (type.isInteger()) {
 			entry["kind"] = "integer";
 			entry["signed"] = type.isSignedInteger();
@@ -81,6 +87,11 @@ struct Types {
 		} else {
 			requireCompilerInvariant(type.isFunction(), "debug variable has no runtime representation");
 			entry["kind"] = "function";
+			entry["parameters"] = Json::array();
+			for (const DataType &parameter : type.functionSignature->parameters)
+				entry["parameters"].push_back(add(parameter));
+			if (type.functionSignature->result.isRuntimeValueType())
+				entry["result"] = add(type.functionSignature->result);
 		}
 		entries[index] = std::move(entry);
 		return index;
@@ -167,6 +178,20 @@ void emitDebugLocation(ParseContext &context, const Range &range) {
 		addresses.push_back(address);
 	}
 	metadata["types"] = std::move(types.entries);
+	// A user section can expand through several library sections. Attribute the
+	// underlying loop to the enclosing authored header without matching its text.
+	metadata["loops"] = Json::array();
+	const Range *header = nullptr;
+	for (const auto &frame : context.sectionFlexBodyFrames) {
+		const Range &opening = frame.openingExpression->range;
+		if (!opening.sourceStart().sourceFile->isInternal)
+			header = &opening;
+		if (frame.debugIteration && frame.debugIteration->getFunction() == function && header) {
+			metadata["loops"].push_back(location(*header));
+			addresses.push_back(frame.debugIteration);
+			header = nullptr;
+		}
+	}
 	auto *pointer = builder.getPtrTy();
 	auto *slotsType = llvm::ArrayType::get(pointer, addresses.size());
 	auto &entry = function->getEntryBlock();

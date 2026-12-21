@@ -57,6 +57,9 @@ enum WebCompileStatus {
 
 enum class WebOutputKind {
 	ProgramWasm,
+	TracedWasm,
+	DebuggedWasm,
+	DebugViewWasm,
 	ShaderSpirv,
 };
 
@@ -176,7 +179,7 @@ struct WebCompilerState {
 	std::shared_ptr<WebOutput> output = std::make_shared<WebOutput>();
 	// Keep one entry per target so alternating vertex/fragment requests reuse
 	// their own state. The batch API has no long-lived compile session.
-	using Profile = std::tuple<WebOutputKind, ParseContext::ShaderStage, bool>;
+	using Profile = std::pair<WebOutputKind, ParseContext::ShaderStage>;
 	std::optional<std::map<Profile, WebBuild>> builds;
 	Json incremental;
 	std::vector<CompilerLogEntry> compilerLog;
@@ -536,9 +539,7 @@ bool generateWebProgram(
 	return success;
 }
 
-int compileAndEmit(
-	WebOutputKind outputKind, ParseContext::ShaderStage shaderStage, bool traceExecution = false, bool debugExecution = false
-) {
+int compileAndEmit(WebOutputKind outputKind, ParseContext::ShaderStage shaderStage) {
 	WebCompilerState &state = webState();
 	if (!state.initialized) {
 		appendCompilerLog("error", "compiler state is not initialized");
@@ -553,13 +554,13 @@ int compileAndEmit(
 	auto context = std::make_unique<ParseContext>();
 	context->options.inputPath = state.entryPath;
 	context->options.outputPath = outputKind == WebOutputKind::ShaderSpirv ? kOutputSpirvPath : kOutputWasmPath;
-	context->options.emitWASM = outputKind == WebOutputKind::ProgramWasm;
+	context->options.emitWASM = outputKind != WebOutputKind::ShaderSpirv;
 	context->options.emitSPIRV = outputKind == WebOutputKind::ShaderSpirv;
 	context->options.shaderStage = shaderStage;
-	context->options.traceExecution = traceExecution;
+	context->options.traceExecution = outputKind == WebOutputKind::TracedWasm;
 	context->options.bodyCheckMode = BodyCheckMode::Needed;
-	context->options.debugExecution = debugExecution;
-	if (debugExecution)
+	context->options.debugExecution = outputKind == WebOutputKind::DebuggedWasm;
+	if (context->options.debugExecution)
 		context->options.optimizationLevel = 0;
 	auto memoryFileSystem = std::make_unique<lsp::MemoryFileSystem>(std::make_unique<lsp::LocalFileSystem>());
 	if (state.mainSource)
@@ -570,7 +571,7 @@ int compileAndEmit(
 	WebDiagnostics diagnostics;
 	bool frontEndSuccess;
 	if (state.builds) {
-		build = &(*state.builds)[{outputKind, shaderStage, traceExecution}];
+		build = &(*state.builds)[{outputKind, shaderStage}];
 		if (build->entry != state.entryPath) {
 			*build = {};
 			build->entry = state.entryPath;
@@ -632,7 +633,7 @@ int compileAndEmit(
 		return WebCompileStatusCompileFailed;
 	}
 
-	if (outputKind == WebOutputKind::ProgramWasm && (!build || state.output != build->output)) {
+	if (outputKind != WebOutputKind::ShaderSpirv && (!build || state.output != build->output)) {
 		std::string readError;
 		if (!readBinaryFile(kOutputWasmPath, state.output->outputWasm, readError)) {
 			appendCompilerLog("error", "failed to read emitted wasm: " + readError);
@@ -800,11 +801,15 @@ EMSCRIPTEN_KEEPALIVE int dynlex_web_compile_and_emit_wasm() {
 }
 
 EMSCRIPTEN_KEEPALIVE int dynlex_web_compile_and_emit_wasm_traced() {
-	return compileAndEmit(WebOutputKind::ProgramWasm, ParseContext::ShaderStage::Fragment, true);
+	return compileAndEmit(WebOutputKind::TracedWasm, ParseContext::ShaderStage::Fragment);
 }
 
 EMSCRIPTEN_KEEPALIVE int dynlex_web_compile_and_emit_wasm_debugged() {
-	return compileAndEmit(WebOutputKind::ProgramWasm, ParseContext::ShaderStage::Fragment, false, true);
+	return compileAndEmit(WebOutputKind::DebuggedWasm, ParseContext::ShaderStage::Fragment);
+}
+
+EMSCRIPTEN_KEEPALIVE int dynlex_web_compile_and_emit_wasm_debug_view() {
+	return compileAndEmit(WebOutputKind::DebugViewWasm, ParseContext::ShaderStage::Fragment);
 }
 
 EMSCRIPTEN_KEEPALIVE int dynlex_web_compile_and_emit_shader_spirv(const char *shaderStage) {

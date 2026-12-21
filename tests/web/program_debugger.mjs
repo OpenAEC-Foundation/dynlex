@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createDebugRenderer } from '../../src/web/ide/public/compiler/runtimeDebug.js';
 import { ProgramDebugger } from '../../src/web/compiler/debugger.js';
 import { readCString } from '../../src/web/ide/public/compiler/runtimeFilesystem.js';
 
@@ -10,11 +12,29 @@ const text = value => {
   return pointer;
 };
 const name = text('main'), helper = text('helper');
-const types = [{ kind: 'integer', name: 'a 64-bit integer', size: 8, bits: 64, signed: true },
-  { kind: 'array', name: 'a pair of scores', size: 16, count: 2, stride: 8, element: 0 }];
+const bytes = await readFile(new URL('../../src/web/compiler/debug-view.wasm', import.meta.url));
+const render = createDebugRenderer(bytes, 1048576);
+assert.throws(() => createDebugRenderer(bytes, 1)([{kind:'boolean'}],
+  [{name:'flag',type:0,initialized:true,value:'0',samples:[]}]), /output limit/);
+const examples = [
+  [{kind:'integer',bits:32,signed:true}, '3', '3', 'a 32-bit integer'],
+  [{kind:'boolean'}, '1', 'true', 'a boolean'],
+  [{kind:'boolean'}, '0', 'false', 'a boolean'],
+  [{kind:'pointer',element:0}, '0x0', 'null', 'a pointer to a 32-bit integer'],
+  [{kind:'struct',pattern:'[an|] order {id}',fields:[{name:'price'}]}, '', '{price}', 'an order …'],
+  [{kind:'float',bits:64}, '1.5', '1.5', 'a 64-bit floating-point number'],
+  [{kind:'function',parameters:[0,1],result:5}, '0x9', '0x9', 'a callback receiving (a 32-bit integer, a boolean) returning a 64-bit floating-point number'],
+  [{kind:'integer',bits:8,signed:false}, '245', '245', 'an 8-bit unsigned integer'],
+  [{kind:'pointer'}, '', '<uninitialized>', 'a pointer']
+];
+const displays = render(examples.map(([layout]) => layout), examples.map(([, value], type) =>
+  ({ name:'item', type, initialized:type !== 8, value, samples:[] })));
+assert.deepEqual(displays.map(({value,type}) => [value,type]), examples.map(entry => entry.slice(2)));
+const types = [{ kind: 'integer', size: 8, bits: 64, signed: true },
+  { kind: 'array', size: 16, count: 2, stride: 8, element: 0 }];
 const metadata = line => text(JSON.stringify({ uri: 'file:///workspace/main.dl',
   range: { start: { line, character: 0 }, end: { line, character: 5 } },
-  types, variables: [{ name: 'counter', type: 0, initialized: true,
+  types, loops: [], variables: [{ name: 'counter', type: 0, initialized: true,
     uri: 'file:///workspace/main.dl', range: { start: { line: 0, character: 4 }, end: { line: 0, character: 11 } } },
   { name: 'values', type: 1, initialized: true, uri: 'file:///workspace/helper.dl' }] }));
 const points = [0, 1, 2, 3].map(metadata);
@@ -23,13 +43,15 @@ view.setUint32(addresses, values, true); view.setUint32(addresses + 4, values, t
 view.setBigInt64(values, -9007199254740993n, true); view.setBigInt64(values + 8, 42n, true);
 const events = [];
 let flushed = 0;
-const debuggerSession = new ProgramDebugger(memory, readCString, event => events.push(event), () => flushed++);
+const debuggerSession = new ProgramDebugger(memory, readCString, event => events.push(event), () => flushed++, render);
+// This unit test inspects events synchronously. Browser tests exercise the worker yield.
+debuggerSession.lastYield = Infinity;
 debuggerSession.enter(name, points[0]);
 let paused = debuggerSession.point(points[0], addresses);
 assert.equal(events.at(-1).type, 'program-paused');
 assert.equal(events.at(-1).frames[0].variables[0].value, '-9007199254740993');
 const reference = events.at(-1).frames[0].variables[1].reference;
-assert.equal(events.at(-1).frames[0].variables[1].type, 'a pair of scores');
+assert.equal(events.at(-1).frames[0].variables[1].type, 'a fixed array containing 2 items whose type is a 64-bit integer');
 assert.equal(events.at(-1).frames[0].variables[1].value, '[…]');
 assert.deepEqual(debuggerSession.command({ command: 'variables', pause: 1, reference }).map(variable => variable.value),
   ['-9007199254740993', '42']);
@@ -59,19 +81,38 @@ paused = debuggerSession.point(points[2], addresses);
 debuggerSession.command({ command: 'continue', pause: 6 }); await paused;
 debuggerSession.leave();
 assert.equal(flushed, 6, 'Output was not flushed before each pause');
+const automatic = new ProgramDebugger(memory, readCString, event => events.push(event), () => {},
+  () => assert.fail('Run evaluated a hidden snapshot'), [], undefined, true);
+automatic.enter(name, points[0]);
+const entryPause = automatic.point(points[0], addresses);
+assert.deepEqual(events.at(-1).frames, []);
+automatic.command({command:'continue',pause:1});
+await entryPause;
+automatic.leave();
 view.setUint32(values, 0x12ffffff, true);
-const narrowTypes = [{ kind: 'integer', name: 'a 24-bit signed integer', size: 4, bits: 24, signed: true },
-  { kind: 'integer', name: 'a 24-bit unsigned integer', size: 4, bits: 24, signed: false }];
+const narrowTypes = [{ kind: 'integer', size: 4, bits: 24, signed: true },
+  { kind: 'integer', size: 4, bits: 24, signed: false }];
 assert.equal(debuggerSession.describe('signed', 0, values, narrowTypes).value, '-1');
 assert.equal(debuggerSession.describe('unsigned', 1, values, narrowTypes).value, '16777215');
+const frame = { history:new Map(), point:{metadata:{types}} };
+const sample = (iteration, value) => {
+  const variable = { name:'x', uri:'main.dl', range:{start:{line:2}}, type:0, initialized:true, value, samples:[] };
+  debuggerSession.sample(frame, [{uri:'main.dl',line:3,iteration}], [variable]);
+  return variable.samples;
+};
+for (let index = 1; index <= 20; index++) sample(index, String(index));
+assert.deepEqual(sample(20, '25'), [...Array.from({ length:15 }, (_, index) => index + 5),25]);
+assert.deepEqual(sample(21, '9007199254740993'), [], 'Rounded integer in plot');
+assert.deepEqual(sample(1, '1'), [1]);
 console.log('Runtime debugger: exact values, child inspection, call stacks, step modes, breakpoints and stale-pause rejection passed.');
 
 // An embedded editor only exposes its own source. A helper may run before
 // the first visible instruction, or between two steps in the lesson.
 const source = 'file:///workspace/main.dl';
-const other = text(JSON.stringify({uri:'file:///workspace/helper.dl',range:{start:{line:4}},variables:[]}));
+const other = text(JSON.stringify({uri:'file:///workspace/helper.dl',range:{start:{line:4}},variables:[],loops:[]}));
 const steps = [];
-const embedded = new ProgramDebugger(memory,readCString,event=>steps.push(event),()=>{},[],source);
+const embedded = new ProgramDebugger(memory,readCString,event=>steps.push(event),()=>{},render,[],source);
+embedded.lastYield = Infinity;
 embedded.enter(name, other);
 await embedded.point(other, addresses);
 assert.equal(steps.length,0);
