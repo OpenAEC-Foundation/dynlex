@@ -72,7 +72,7 @@ export class ProgramDebugger {
   }
   describe(name, typeIndex, address, types, initialized = true) {
     const type = types[typeIndex];
-    const variable = { name, type: typeIndex, initialized, value: '', samples: [], reference: 0, children: 0 };
+    const variable = { name, type: typeIndex, initialized, value: '', samples: [], sampleLoops: [], reference: 0, children: 0 };
     if (!initialized) return variable;
     switch (type.kind) {
       case 'integer': {
@@ -118,6 +118,7 @@ export class ProgramDebugger {
     const path = [''];
     for (const loop of loops) path.push(path.at(-1) + JSON.stringify(loop));
     const iteration = path.at(-1);
+    const context = loops.map(({line, iteration}) => ({line, iteration}));
     for (const variable of variables) {
       if (!variable.initialized) continue;
       const kind = frame.point.metadata.types[variable.type].kind;
@@ -129,11 +130,12 @@ export class ProgramDebugger {
       let series = frame.history.get(key);
       if (!series || series.scope !== scope) series = { scope, samples: [] };
       if (series.iteration === iteration) series.samples.pop();
-      series.samples.push(value);
+      series.samples.push({value, context});
       if (series.samples.length > 16) series.samples.shift();
       series.iteration = iteration;
       frame.history.set(key, series);
-      variable.samples = series.samples.slice();
+      variable.samples = series.samples.map(sample => sample.value);
+      variable.sampleLoops = series.samples.map(sample => sample.context);
     }
   }
   snapshot() {

@@ -23,7 +23,7 @@ export function createDebugRenderer(bytes, outputLimit) {
       const { type, value, plot } = result[index];
       if (typeof type !== 'string' || typeof value !== 'string' || typeof plot !== 'boolean')
         throw new Error('Invalid debug display');
-      return { ...variable, type, value, samples: plot ? variable.samples : [] };
+      return { ...variable, type, value, samples: plot ? variable.samples : [], sampleLoops: plot ? variable.sampleLoops : [] };
     });
   };
 }

@@ -15,7 +15,7 @@ const name = text('main'), helper = text('helper');
 const bytes = await readFile(new URL('../../src/web/compiler/debug-view.wasm', import.meta.url));
 const render = createDebugRenderer(bytes, 1048576);
 assert.throws(() => createDebugRenderer(bytes, 1)([{kind:'boolean'}],
-  [{name:'flag',type:0,initialized:true,value:'0',samples:[]}]), /output limit/);
+  [{name:'flag',type:0,initialized:true,value:'0',samples:[],sampleLoops:[]}]), /output limit/);
 const examples = [
   [{kind:'integer',bits:32,signed:true}, '3', '3', 'a 32-bit integer'],
   [{kind:'boolean'}, '1', 'true', 'a boolean'],
@@ -28,7 +28,7 @@ const examples = [
   [{kind:'pointer'}, '', '<uninitialized>', 'a pointer']
 ];
 const displays = render(examples.map(([layout]) => layout), examples.map(([, value], type) =>
-  ({ name:'item', type, initialized:type !== 8, value, samples:[] })));
+  ({ name:'item', type, initialized:type !== 8, value, samples:[],sampleLoops:[] })));
 assert.deepEqual(displays.map(({value,type}) => [value,type]), examples.map(entry => entry.slice(2)));
 const types = [{ kind: 'integer', size: 8, bits: 64, signed: true },
   { kind: 'array', size: 16, count: 2, stride: 8, element: 0 }];
@@ -95,20 +95,26 @@ const narrowTypes = [{ kind: 'integer', size: 4, bits: 24, signed: true },
 assert.equal(debuggerSession.describe('signed', 0, values, narrowTypes).value, '-1');
 assert.equal(debuggerSession.describe('unsigned', 1, values, narrowTypes).value, '16777215');
 const frame = { history:new Map(), point:{metadata:{types}} };
+let samples;
 const sample = (iteration, value) => {
-  const variable = { name:'x', uri:'main.dl', range:{start:{line:2}}, type:0, initialized:true, value, samples:[], loopDepth:0 };
+  const variable = { name:'x', uri:'main.dl', range:{start:{line:2}}, type:0, initialized:true, value, samples:[],sampleLoops:[], loopDepth:0 };
   debuggerSession.sample(frame, [{uri:'main.dl',line:3,iteration}], [variable]);
+  samples = variable;
   return variable.samples;
 };
 for (let index = 1; index <= 20; index++) sample(index, String(index));
 assert.deepEqual(sample(20, '25'), [...Array.from({ length:15 }, (_, index) => index + 5),25]);
+assert.deepEqual(samples.sampleLoops.map(([loop]) => loop.iteration), Array.from({length:16}, (_,index) => index + 5));
+assert.equal(samples.sampleLoops.at(-1)[0].line,3);
+assert.deepEqual(sample(29, '-9').slice(-2), [25,-9]);
+assert.deepEqual(samples.sampleLoops.slice(-2).map(([loop]) => loop.iteration), [20,29]);
 assert.deepEqual(sample(21, '9007199254740993'), [], 'Rounded integer in plot');
 assert.deepEqual(sample(1, '1'), [1]);
 const nested = (outer, inner, value) => {
   const loops = [{uri:'main.dl',line:3,iteration:outer}];
   if (inner) loops.push({uri:'main.dl',line:5,iteration:inner});
   const variables = [0,1].map(loopDepth => ({
-    name:'score',uri:'main.dl',range:{start:{line:loopDepth ? 3 : 1}},type:0,initialized:true,value,samples:[],loopDepth
+    name:'score',uri:'main.dl',range:{start:{line:loopDepth ? 3 : 1}},type:0,initialized:true,value,samples:[],sampleLoops:[],loopDepth
   }));
   debuggerSession.sample(frame, loops, variables);
   return variables.map(variable => variable.samples);
