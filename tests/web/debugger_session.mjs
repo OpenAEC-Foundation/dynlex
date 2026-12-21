@@ -141,7 +141,7 @@ export async function verifyDebuggerLoops() {
     require(total.samples.join() === sums.slice(0, index + 1).join(), 'Lost running total: ' + total.samples);
     require(total.sampleLoops.every(([outer, inner], position) =>
       outer.line === 3 && outer.iteration === Math.floor(position / 3) + 1 &&
-      inner.line === 4 && inner.iteration === position % 3 + 1), 'Wrong loop context on a historical bar');
+      inner.line === 4 && inner.iteration === position % 3 + 1), 'Wrong loop context on a historical point');
     const counter = frame.variables.find(item => item.name === 'index');
     require(counter.samples.join() === [1,2,3].slice(0, index % 3 + 1).join(), 'Reused previous loop counter: ' + counter.samples);
   }

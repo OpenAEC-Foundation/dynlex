@@ -24,11 +24,10 @@ to plot it. The six stops show 1, 3, 6, 7, 9 and 12 on one graph.
 The inner loop initializes `index` again on each outer pass, so its graph
 starts over at 1.
 
-Each bar represents a sampled iteration. Hover over the bar to read the
-value and the loop iterations that produced it. Click or tap to pin the
-reading until you select another bar, click away or resume execution.
-Bars extend above or below the zero line. The overlaid line connects samples
-in the order you paused.
+The line connects samples in pause order on a grid spanning the sampled
+range. Move across the graph to highlight the nearest point with crosshairs
+and read its value and loop iterations. Click or tap to pin the reading until
+you select another point, click away or resume execution.
 
 ## Customize the display
 
