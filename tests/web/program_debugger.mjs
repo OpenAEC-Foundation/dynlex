@@ -34,9 +34,9 @@ const types = [{ kind: 'integer', size: 8, bits: 64, signed: true },
   { kind: 'array', size: 16, count: 2, stride: 8, element: 0 }];
 const metadata = line => text(JSON.stringify({ uri: 'file:///workspace/main.dl',
   range: { start: { line, character: 0 }, end: { line, character: 5 } },
-  types, loops: [], variables: [{ name: 'counter', type: 0, initialized: true,
+  types, loops: [], variables: [{ name: 'counter', type: 0, initialized: true, loopDepth:0,
     uri: 'file:///workspace/main.dl', range: { start: { line: 0, character: 4 }, end: { line: 0, character: 11 } } },
-  { name: 'values', type: 1, initialized: true, uri: 'file:///workspace/helper.dl' }] }));
+  { name: 'values', type: 1, initialized: true, loopDepth:0, uri: 'file:///workspace/helper.dl' }] }));
 const points = [0, 1, 2, 3].map(metadata);
 const view = new DataView(memory.buffer), addresses = 16384, values = 16400;
 view.setUint32(addresses, values, true); view.setUint32(addresses + 4, values, true);
@@ -96,7 +96,7 @@ assert.equal(debuggerSession.describe('signed', 0, values, narrowTypes).value, '
 assert.equal(debuggerSession.describe('unsigned', 1, values, narrowTypes).value, '16777215');
 const frame = { history:new Map(), point:{metadata:{types}} };
 const sample = (iteration, value) => {
-  const variable = { name:'x', uri:'main.dl', range:{start:{line:2}}, type:0, initialized:true, value, samples:[] };
+  const variable = { name:'x', uri:'main.dl', range:{start:{line:2}}, type:0, initialized:true, value, samples:[], loopDepth:0 };
   debuggerSession.sample(frame, [{uri:'main.dl',line:3,iteration}], [variable]);
   return variable.samples;
 };
@@ -104,6 +104,22 @@ for (let index = 1; index <= 20; index++) sample(index, String(index));
 assert.deepEqual(sample(20, '25'), [...Array.from({ length:15 }, (_, index) => index + 5),25]);
 assert.deepEqual(sample(21, '9007199254740993'), [], 'Rounded integer in plot');
 assert.deepEqual(sample(1, '1'), [1]);
+const nested = (outer, inner, value) => {
+  const loops = [{uri:'main.dl',line:3,iteration:outer}];
+  if (inner) loops.push({uri:'main.dl',line:5,iteration:inner});
+  const variables = [0,1].map(loopDepth => ({
+    name:'score',uri:'main.dl',range:{start:{line:loopDepth ? 3 : 1}},type:0,initialized:true,value,samples:[],loopDepth
+  }));
+  debuggerSession.sample(frame, loops, variables);
+  return variables.map(variable => variable.samples);
+};
+assert.deepEqual(nested(1,1,'1'), [[1],[1]]);
+assert.deepEqual(nested(1,2,'3'), [[1,3],[1,3]]);
+assert.deepEqual(nested(2,1,'3'), [[1,3,3],[3]]);
+assert.deepEqual(nested(2,1,'4'), [[1,3,4],[4]]);
+assert.deepEqual(nested(2,2,'6'), [[1,3,4,6],[4,6]]);
+assert.deepEqual(nested(3,0,'7')[0], [1,3,4,6,7]);
+assert.deepEqual(nested(3,1,'8'), [[1,3,4,6,7,8],[7,8]]);
 console.log('Runtime debugger: exact values, child inspection, call stacks, step modes, breakpoints and stale-pause rejection passed.');
 
 // An embedded editor only exposes its own source. A helper may run before

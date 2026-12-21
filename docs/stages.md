@@ -1230,6 +1230,9 @@ including offsets, strides, numeric widths, signedness and authored class
 patterns. Only a debug build allocates loop counters. Each counter starts at
 zero before the first condition and increments on every body entry. The
 addresses follow the variable addresses in outermost-to-innermost order.
+Each variable records how many of those loop bodies enclose its declaration.
+The debugger uses those enclosing iterations to identify a new binding and
+the full sequence of iterations to identify a graph point.
 The execution worker reads these addresses only while paused.
 
 The browser runs [a separate DynLex view](debug-views.md) over copies of the

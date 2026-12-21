@@ -109,11 +109,15 @@ export class ProgramDebugger {
       frame.history.clear();
       return;
     }
-    const { uri, line, iteration } = loops.at(-1);
-    const scope = JSON.stringify([loops.slice(0, -1), uri, line]);
-    if (scope !== frame.scope || iteration < frame.iteration) frame.history.clear();
-    frame.scope = scope;
-    frame.iteration = iteration;
+    const root = loops[0];
+    if (frame.root && (root.uri !== frame.root.uri || root.line !== frame.root.line || root.iteration < frame.root.iteration))
+      frame.history.clear();
+    frame.root = root;
+    // The full path identifies a point. Only loops enclosing a declaration
+    // determine whether the variable has been created again.
+    const path = [''];
+    for (const loop of loops) path.push(path.at(-1) + JSON.stringify(loop));
+    const iteration = path.at(-1);
     for (const variable of variables) {
       if (!variable.initialized) continue;
       const kind = frame.point.metadata.types[variable.type].kind;
@@ -121,7 +125,9 @@ export class ProgramDebugger {
       const value = Number(variable.value);
       if (!Number.isFinite(value) || (kind === 'integer' && !Number.isSafeInteger(value))) continue;
       const key = JSON.stringify([variable.uri, variable.range.start, variable.name]);
-      const series = frame.history.get(key) ?? { samples: [] };
+      const scope = path[variable.loopDepth];
+      let series = frame.history.get(key);
+      if (!series || series.scope !== scope) series = { scope, samples: [] };
       if (series.iteration === iteration) series.samples.pop();
       series.samples.push(value);
       if (series.samples.length > 16) series.samples.shift();
@@ -140,7 +146,7 @@ export class ProgramDebugger {
       }).filter(loop => loop.iteration > 0);
       const variables = metadata.variables.map((variable, index) => ({
           ...this.describe(variable.name, variable.type, this.view(addresses + index * 4, 4).getUint32(0, true),
-            metadata.types, variable.initialized), uri: variable.uri, range: variable.range
+            metadata.types, variable.initialized), uri: variable.uri, range: variable.range, loopDepth: variable.loopDepth
         })).filter(variable => !this.source || variable.uri === this.source);
       this.sample(frame, loops, variables);
       return { name: frame.name, uri: metadata.uri, range: metadata.range, loops,

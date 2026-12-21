@@ -168,30 +168,42 @@ void emitDebugLocation(ParseContext &context, const Range &range) {
 			}
 		}
 	}
+	// A user section can expand through several library sections. Attribute the
+	// underlying loop to the enclosing authored header without matching its text.
+	metadata["loops"] = Json::array();
+	std::vector<Section *> loopBodies;
+	std::vector<llvm::Value *> counters;
+	const ParseContext::SectionFlexBodyFrame *header = nullptr;
+	for (const auto &frame : context.sectionFlexBodyFrames) {
+		const Range &opening = frame.openingExpression->range;
+		if (!opening.sourceStart().sourceFile->isInternal)
+			header = &frame;
+		if (frame.debugIteration && frame.debugIteration->getFunction() == function && header) {
+			metadata["loops"].push_back(location(header->openingExpression->range));
+			loopBodies.push_back(header->bodySection);
+			counters.push_back(frame.debugIteration);
+			header = nullptr;
+		}
+	}
 	for (const auto &[name, storage] : visible) {
 		const auto &[key, address, type, initialized] = storage;
 		Json variable = location(key.definition->range);
 		variable["name"] = name;
 		variable["type"] = types.add(type);
 		variable["initialized"] = initialized;
+		// Header bindings are declared before the body, e.g. a counting loop's index.
+		Section *declaration = key.definition->range.section();
+		size_t depth = 0;
+		for (Section *body : loopBodies) {
+			if (declaration == body || declaration->isDescendantOf(body))
+				++depth;
+		}
+		variable["loopDepth"] = depth;
 		metadata["variables"].push_back(std::move(variable));
 		addresses.push_back(address);
 	}
 	metadata["types"] = std::move(types.entries);
-	// A user section can expand through several library sections. Attribute the
-	// underlying loop to the enclosing authored header without matching its text.
-	metadata["loops"] = Json::array();
-	const Range *header = nullptr;
-	for (const auto &frame : context.sectionFlexBodyFrames) {
-		const Range &opening = frame.openingExpression->range;
-		if (!opening.sourceStart().sourceFile->isInternal)
-			header = &opening;
-		if (frame.debugIteration && frame.debugIteration->getFunction() == function && header) {
-			metadata["loops"].push_back(location(*header));
-			addresses.push_back(frame.debugIteration);
-			header = nullptr;
-		}
-	}
+	addresses.insert(addresses.end(), counters.begin(), counters.end());
 	auto *pointer = builder.getPtrTy();
 	auto *slotsType = llvm::ArrayType::get(pointer, addresses.size());
 	auto &entry = function->getEntryBlock();

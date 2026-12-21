@@ -20,8 +20,9 @@ print line total
 
 Set a breakpoint on the indented `print line total` with F9. Press F5 to
 debug, then F5 to continue to each breakpoint. Select `total` under Variables
-to plot it. The first three stops show 1, 3 and 6. The next outer iteration
-starts a new series at 7.
+to plot it. The six stops show 1, 3, 6, 7, 9 and 12 on one graph.
+The inner loop initializes `index` again on each outer pass, so its graph
+starts over at 1.
 
 ## Customize the display
 
@@ -48,8 +49,10 @@ name, initialization flag, kind and a JSON layout with type-specific fields
 such as `bits` and `signed`. Integers arrive as decimal strings so a label can
 preserve every digit. Expanded children use the same view.
 
-The chart keeps at most 16 sampled iterations per variable in the innermost
-active loop. Multiple pauses within one iteration update its point. Continuing
+The chart keeps at most 16 samples per variable. A variable declared before
+a loop keeps its history as nested loops restart. The combination of outer
+and inner iteration numbers identifies a point. Multiple pauses within the
+same iteration update its point. Continuing
 past a breakpoint without stopping does not collect samples. The iteration
 numbers still count every body entry. On a `loop while` condition, the
 display shows the last completed iteration once the body has run.

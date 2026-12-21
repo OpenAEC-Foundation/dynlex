@@ -121,11 +121,13 @@ export async function verifyDebuggerPureCall() {
 
 export async function verifyDebuggerLoops() {
   await verifyLoopCondition();
+  await verifyNestedSteps();
   const { session, running, pause, output } = await debugProgram('loops.dl');
   let stopped = await pause();
   const uri = stopped.frames[0].uri;
   session.command({ command: 'breakpoints', breakpoints: [5, 6].map(line => ({ uri, line })) });
-  for (const [index, sum] of [1, 3, 6, 7, 9, 12].entries()) {
+  const sums = [1, 3, 6, 7, 9, 12];
+  for (const [index, sum] of sums.entries()) {
     session.command({ command: 'continue', pause: stopped.pause });
     stopped = await pause();
     const frame = stopped.frames[0];
@@ -136,7 +138,9 @@ export async function verifyDebuggerLoops() {
       'Nested loop did not restart');
     const total = frame.variables.find(item => item.name === 'total');
     require(total.value === String(sum), 'Loop instrumentation changed a value');
-    require(total.samples.length === index % 3 + 1 && total.samples.at(-1) === sum, 'Wrong loop history');
+    require(total.samples.join() === sums.slice(0, index + 1).join(), 'Lost running total: ' + total.samples);
+    const counter = frame.variables.find(item => item.name === 'index');
+    require(counter.samples.join() === [1,2,3].slice(0, index % 3 + 1).join(), 'Reused previous loop counter: ' + counter.samples);
   }
   session.command({ command: 'continue', pause: stopped.pause });
   stopped = await pause();
@@ -144,6 +148,23 @@ export async function verifyDebuggerLoops() {
   session.command({ command: 'continue', pause: stopped.pause });
   await running;
   require(output.join('') === '1\n3\n6\n7\n9\n12\n12\n', 'Debugging affected loop execution');
+}
+
+async function verifyNestedSteps() {
+  const { session, running, pause } = await debugProgram('loops.dl');
+  let stopped = await pause();
+  for (;;) {
+    session.command({ command:'over', pause:stopped.pause });
+    stopped = await pause();
+    const frame = stopped.frames[0];
+    if (frame.range.start.line !== 4 || frame.loops[0].iteration !== 2) continue;
+    const total = frame.variables.find(item => item.name === 'total');
+    require(total.value === '6' && total.samples.join() === '1,3,6,6', 'Step over lost the earlier total: ' + total.samples);
+    require(frame.variables.find(item => item.name === 'index').samples.join() === '1', 'Step over retained a previous index');
+    break;
+  }
+  session.command({ command:'continue', pause:stopped.pause });
+  await running;
 }
 
 async function verifyLoopCondition() {
