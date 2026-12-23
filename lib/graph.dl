@@ -36,3 +36,10 @@ to draw graph dot at {a number:x} {a number:y} with radius {a number:radius} in 
 
 to draw graph text {a value:label} at {a number:x} {a number:y} in {integer:ink} on {a pointer to JSON value:graph}:
     add graph shape "text" at x y with 0 0 text label in ink on graph
+
+# These annotations follow the data when a chart is resized or rescaled.
+to [mark graph column] {integer:index} [labeled] {a value:label} [in] {integer:ink} [on] {a pointer to JSON value:graph}:
+    add graph shape "reference" at index 0 with index 0 text label in ink on graph
+
+to [connect graph columns] {integer:first} [and] {integer:last} [labeled] {a value:label} [in] {integer:ink} [on] {a pointer to JSON value:graph}:
+    add graph shape "connector" at first 0 with last 0 text label in ink on graph

@@ -108,6 +108,17 @@ Dot radii are in pixels. A debug drawing accepts up to 2,048 points and
 shapes combined. Use `graph ink 40 170 220` for RGB or -1 for the theme accent.
 The debug library owns the graph and its contents.
 
+On a column graph, mark a reference value and connect two columns by
+zero-based index. These annotations follow the bar positions and value
+scale when the panel changes size. A dashed rule and diamond identify the
+reference. A line with two arrows identifies the pair. Each chart has room
+for one of each. Use two different indices for the connector.
+
+```dynlex
+mark graph column 7 labeled "Pivot" in (graph ink 255 173 45) on (item's graph)
+connect graph columns 1 and 7 labeled "Compare  2 < 4" in (graph ink 45 172 245) on (item's graph)
+```
+
 ## Execution and cost
 
 Studio's Run supports Pause and uses the standard display if paused. Run
